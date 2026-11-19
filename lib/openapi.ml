@@ -81,6 +81,7 @@ let render_response_payload (payload : Contract.response_payload) =
   let content =
     List.filter_map payload.content ~f:(function
       | Text -> Some ("text/plain", yo_obj [ "schema", text_schema ])
+      | Binary -> Some ("application/octet-stream", yo_obj [ "schema", binary_schema ])
       | Json schemas ->
         Some ("application/json", yo_obj [ "schema", render_json_schemas schemas ]))
   in

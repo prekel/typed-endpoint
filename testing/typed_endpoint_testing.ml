@@ -282,6 +282,18 @@ module Backend_conformance = struct
            respond ok ("present", "version:" ^ Int.to_string version))
     ;;
 
+    let binary =
+      endpoint
+        (post / "binary")
+        (Request.binary ())
+        (Response.binary () |> Response.with_header typed_response_header)
+        (fun ok () body ->
+           let%bind result = Request_body.read body in
+           match result with
+           | Ok bytes -> respond ok ("binary", bytes)
+           | Error error -> Request_body.reject error)
+    ;;
+
     let empty_route =
       endpoint
         (get / "empty")
@@ -399,6 +411,7 @@ module Backend_conformance = struct
             ([ vendor_json
              ; literal_braces
              ; bounded
+             ; binary
              ; typed_headers
              ; empty_route
              ; decoded
@@ -501,6 +514,33 @@ module Backend_conformance = struct
       check_response echoed ~status:200 ~content_type:(Some "text/plain; charset=utf-8");
       let%bind echoed_body = body echoed in
       check (String.equal echoed_body "data") "text response body";
+      let%bind () =
+        List.fold
+          [ ""; String.init 256 ~f:Char.of_int_exn ]
+          ~init:(B.Io.return ())
+          ~f:(fun checks bytes ->
+            let%bind () = checks in
+            let%bind response =
+              H.call
+                app
+                ~headers:[ "content-type", "application/octet-stream" ]
+                ~body:bytes
+                `POST
+                "/binary"
+            in
+            check_response
+              response
+              ~status:200
+              ~content_type:(Some "application/octet-stream");
+            check
+              (Option.equal
+                 String.equal
+                 (H.header response "X-Conformance-Result")
+                 (Some "binary"))
+              "binary response header";
+            let%map actual = body response in
+            check (String.equal actual bytes) "binary response bytes")
+      in
       let%bind too_large =
         H.call
           app

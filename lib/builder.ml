@@ -712,6 +712,7 @@ module Make (B : Backend.S) = struct
     type _ payload =
       | Json : (module Response_payload.S with type t = 'a) -> 'a payload
       | PlainText : string payload
+      | Binary : string payload
       | Empty : unit payload
 
     type _ t =
@@ -737,6 +738,10 @@ module Make (B : Backend.S) = struct
 
     let text ?(description = "") () : string t =
       Payload { payload = PlainText; metadata = Documentation.v ~description () }
+    ;;
+
+    let binary ?(description = "") () : string t =
+      Payload { payload = Binary; metadata = Documentation.v ~description () }
     ;;
 
     let empty ?(description = "") () : unit t =
@@ -1308,6 +1313,12 @@ module Make (B : Backend.S) = struct
              ~headers:(("content-type", "text/plain; charset=utf-8") :: headers)
              ~body:value
              ()
+         | Response.Binary ->
+           B.respond
+             ~status
+             ~headers:(("content-type", "application/octet-stream") :: headers)
+             ~body:value
+             ()
          | Response.Json (module P) ->
            B.respond
              ~status
@@ -1461,6 +1472,7 @@ module Make (B : Backend.S) = struct
         (match payload with
          | Response.Empty -> { metadata; content = []; headers = [] }
          | Response.PlainText -> { metadata; content = [ Text ]; headers = [] }
+         | Response.Binary -> { metadata; content = [ Binary ]; headers = [] }
          | Response.Json (module P) ->
            { metadata
            ; content = [ Json [ contract_schema P.t_jsonschema ] ]

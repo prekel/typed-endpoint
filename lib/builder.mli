@@ -759,6 +759,12 @@ module Make (B : Backend.S) : sig
         string, which is retained in the required OpenAPI response field. *)
     val text : ?description:string -> unit -> string t
 
+    (** Declares an [application/octet-stream] response. The payload is an
+        OCaml string of bytes, emitted unchanged without a charset parameter.
+        The body is fully buffered; streaming is not supported. [description]
+        defaults to the empty string. *)
+    val binary : ?description:string -> unit -> string t
+
     (** Declares a body-less response, for example a [`No_content] case.
         [description] defaults to the empty string, which is retained in the
         required OpenAPI response field. *)

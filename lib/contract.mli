@@ -244,6 +244,7 @@ type request_body =
     status are merged and rendered as an OpenAPI [oneOf]. *)
 type response_content =
   | Text
+  | Binary (** An [application/octet-stream] representation of raw bytes. *)
   | Json of Schema.t list
 
 (** One response header declared for a status. Header names are compared

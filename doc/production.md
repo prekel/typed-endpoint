@@ -10,6 +10,11 @@ Runtime и OpenAPI используют один список типов с од
 `max_body_bytes`; декларация нулевого или отрицательного лимита не компилируется.
 Multipart, form data и streaming response пока не входят в API.
 
+`Response.binary ?description ()` возвращает полностью буферизованный `string`
+как байты с `Content-Type: application/octet-stream` без `charset`, экранирования
+или перекодирования. OpenAPI описывает ответ как `type: string`, `format: binary`.
+Типизированные заголовки добавляются через `Response.with_header`.
+
 ## URI и query
 
 Backend передаёт path capture и query value в codec после однократного

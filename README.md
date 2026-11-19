@@ -362,8 +362,8 @@ response components с хешами не создаются. Анонимные 
 ссылок сохраняются. У генератора один читаемый формат без режима Compact.
 
 `description` необязателен у ответов, запросов, security schemes и групп
-маршрутов. У `Response.text`, `Response.empty`, `Request.text`, `Request.binary`,
-`Security.Scheme.*` и `Group.make*` он по умолчанию равен пустой строке.
+маршрутов. У `Response.text`, `Response.binary`, `Response.empty`, `Request.text`,
+`Request.binary`, `Security.Scheme.*` и `Group.make*` он по умолчанию равен пустой строке.
 Обязательное поле `description` в OpenAPI-ответе сохраняется даже для пустой строки.
 Описание конкретного JSON-ответа можно переопределить без изменения DTO:
 
@@ -387,6 +387,20 @@ JSON перечислите конкретные типы через
 `~media_types:[ "application/json"; "application/vnd.example+json" ]`:
 runtime и OpenAPI используют один список и один codec. Суффиксный wildcard
 `application/*+json` не поддерживается.
+
+`Response.binary ()` возвращает `string` как неизменённую последовательность
+байтов с `Content-Type: application/octet-stream` без `charset`. Например:
+
+```ocaml
+get / "download"
+|> documented
+|> accepts Request.empty
+|> returns (case `OK (Response.binary ~description:"File contents" ()))
+==> fun ok () () -> respond ok "\000\255"
+```
+
+В OpenAPI ответ получает схему `type: string`, `format: binary`. Тело целиком
+находится в памяти; streaming пока не поддерживается.
 
 Если один guard или набор зависимостей используется несколькими маршрутами,
 контекст один раз прикрепляется через `Group.make_with_context`. Его тип

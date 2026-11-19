@@ -176,6 +176,7 @@ type request_body =
 
 type response_content =
   | Text
+  | Binary
   | Json of Schema.t list
 
 type response_header =
@@ -792,11 +793,16 @@ let merge_payloads primary secondary =
   let has_text =
     List.exists contents ~f:(function
       | Text -> true
-      | Json _ -> false)
+      | Binary | Json _ -> false)
+  in
+  let has_binary =
+    List.exists contents ~f:(function
+      | Binary -> true
+      | Text | Json _ -> false)
   in
   let schemas =
     List.concat_map contents ~f:(function
-      | Text -> []
+      | Text | Binary -> []
       | Json schemas -> schemas)
     |> deduplicate_schemas
   in
@@ -821,6 +827,10 @@ let merge_payloads primary secondary =
          [ Text ]
        else
          [])
+      @ (if has_binary then
+           [ Binary ]
+         else
+           [])
       @ json_content
   }
 ;;
@@ -868,7 +878,7 @@ let schemas_of_endpoint (endpoint : endpoint) =
     List.concat_map endpoint.responses ~f:(fun response ->
       List.map response.payload.headers ~f:(fun header -> header.schema)
       @ List.concat_map response.payload.content ~f:(function
-        | Text -> []
+        | Text | Binary -> []
         | Json schemas -> schemas))
   in
   params @ request @ responses
