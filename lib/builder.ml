@@ -722,6 +722,7 @@ module Make (B : Backend.S) = struct
           }
           -> 'a t
       | With_header : 'header Header.t * 'body t -> ('header * 'body) t
+      | With_link : string * Openapi.Link.t * 'a t -> 'a t
 
     let json
       : type a. ?description:string -> (module Response_payload.S with type t = a) -> a t
@@ -748,6 +749,7 @@ module Make (B : Backend.S) = struct
       Payload { payload = Empty; metadata = Documentation.v ~description () }
     ;;
 
+    let with_link ~name link response = With_link (name, link, response)
     let with_header header response = With_header (header, response)
 
     type (+'status, 'a) case_data =
@@ -1038,18 +1040,23 @@ module Make (B : Backend.S) = struct
     ;;
   end
 
+  type 'a scalar_codec =
+    { decoder : (module Parameter.S with type t = 'a)
+    ; to_string : ('a -> string) option
+    }
+
   type 'a query_codec =
-    | Scalar_query of (module Parameter.S with type t = 'a)
-    | Array_query of 'a Query.t
+    | Scalar_query of 'a scalar_codec
+    | Array_query of 'a Query.t * ('a -> string list) option
 
   let query_schema : type a. a query_codec -> a Json_schema.t = function
-    | Scalar_query (module P) -> P.t_jsonschema
-    | Array_query query -> query.schema
+    | Scalar_query { decoder = (module P); _ } -> P.t_jsonschema
+    | Array_query (query, _) -> query.schema
   ;;
 
-  let query_encoding = function
+  let query_encoding : type a. a query_codec -> Query.encoding option = function
     | Scalar_query _ -> None
-    | Array_query query -> Some query.Query.encoding
+    | Array_query (query, _) -> Some query.Query.encoding
   ;;
 
   let parse_query
@@ -1063,16 +1070,16 @@ module Make (B : Backend.S) = struct
       let duplicate =
         match codec with
         | Scalar_query _ -> List.length values > 1
-        | Array_query { encoding = `Csv; _ } -> List.length values > 1
-        | Array_query { encoding = `Repeated; _ } -> false
+        | Array_query ({ encoding = `Csv; _ }, _) -> List.length values > 1
+        | Array_query ({ encoding = `Repeated; _ }, _) -> false
       in
       if duplicate then
         Error (Decode_error.Duplicate_parameter { source = `Query; name })
       else (
         let result =
           match codec with
-          | Scalar_query (module P) -> P.of_string (List.hd_exn values)
-          | Array_query query ->
+          | Scalar_query { decoder = (module P); _ } -> P.of_string (List.hd_exn values)
+          | Array_query (query, _) ->
             let values =
               match query.encoding with
               | `Csv -> String.split (List.hd_exn values) ~on:','
@@ -1090,9 +1097,7 @@ module Make (B : Backend.S) = struct
   type (_, _) path =
     | End : ('f, 'f) path
     | Static : string * ('h, 'f) path -> ('h, 'f) path
-    | Param :
-        string * (module Parameter.S with type t = 'p) * ('h, 'f) path
-        -> ('p -> 'h, 'f) path
+    | Param : string * 'p scalar_codec * ('h, 'f) path -> ('p -> 'h, 'f) path
     | Query : string * 'q query_codec * ('h, 'f) path -> ('q option -> 'h, 'f) path
     | QueryReq : string * 'q query_codec * ('h, 'f) path -> ('q -> 'h, 'f) path
     | Request_header : 'header Header.t * ('h, 'f) path -> ('header -> 'h, 'f) path
@@ -1104,8 +1109,7 @@ module Make (B : Backend.S) = struct
       match p with
       | End -> acc
       | Static (seg, rest) -> collect rest (seg :: acc)
-      | Param (name, (module P : Parameter.S with type t = _), rest) ->
-        collect rest ((":" ^ name) :: acc)
+      | Param (name, _, rest) -> collect rest ((":" ^ name) :: acc)
       | Query (_, _, rest) -> collect rest acc
       | QueryReq (_, _, rest) -> collect rest acc
       | Request_header (_, rest) -> collect rest acc
@@ -1147,7 +1151,7 @@ module Make (B : Backend.S) = struct
     match pattern with
     | End -> Ok handler
     | Static (_seg, rest) -> apply_path rest handler req0
-    | Param (name, (module P : Parameter.S with type t = _), rest) ->
+    | Param (name, { decoder = (module P); _ }, rest) ->
       let raw = B.param req0 name in
       (match P.of_string raw with
        | Error error ->
@@ -1300,6 +1304,7 @@ module Make (B : Backend.S) = struct
     let rec render : type a. (string * string) list -> a Response.t -> a -> B.resp B.io =
       fun headers spec value ->
       match spec with
+      | Response.With_link (_, _, response) -> render headers response value
       | Response.With_header (header, response) ->
         let header = encode_response_header header (fst value) in
         let headers = Option.to_list header @ headers in
@@ -1450,6 +1455,9 @@ module Make (B : Backend.S) = struct
       =
       fun r ->
       match r with
+      | Response.With_link (name, link, response) ->
+        let payload = response_payload_spec_of_response response in
+        { payload with links = (name, link) :: payload.links }
       | Response.With_header (header, response) ->
         let name, required, schema, metadata =
           match header with
@@ -1470,13 +1478,15 @@ module Make (B : Backend.S) = struct
         }
       | Response.Payload { payload; metadata } ->
         (match payload with
-         | Response.Empty -> { metadata; content = []; headers = [] }
-         | Response.PlainText -> { metadata; content = [ Text ]; headers = [] }
-         | Response.Binary -> { metadata; content = [ Binary ]; headers = [] }
+         | Response.Empty -> { metadata; content = []; headers = []; links = [] }
+         | Response.PlainText ->
+           { metadata; content = [ Text ]; headers = []; links = [] }
+         | Response.Binary -> { metadata; content = [ Binary ]; headers = []; links = [] }
          | Response.Json (module P) ->
            { metadata
            ; content = [ Json [ contract_schema P.t_jsonschema ] ]
            ; headers = []
+           ; links = []
            })
     ;;
 
@@ -1508,7 +1518,7 @@ module Make (B : Backend.S) = struct
       match p with
       | End -> []
       | Static (_, rest) -> path_params rest
-      | Param (name, (module P : Parameter.S with type t = _), rest) ->
+      | Param (name, { decoder = (module P); _ }, rest) ->
         { name
         ; kind = `Path
         ; query_encoding = None
@@ -1793,6 +1803,13 @@ module Make (B : Backend.S) = struct
           ; captures : string list
           }
       | Duplicate_operation_id of string
+      | Invalid_response_link of
+          { meth : string
+          ; path : string
+          ; status : int
+          ; name : string
+          ; reason : string
+          }
       | Duplicate_parameter of
           { meth : string
           ; path : string
@@ -1987,18 +2004,27 @@ module Make (B : Backend.S) = struct
   ;;
 
   type (_, _) argument =
-    | Scalar_argument :
-        string * (module Parameter.S with type t = 'a)
-        -> ('a, [ `Scalar ]) argument
-    | Query_argument : string * 'a Query.t -> ('a, [ `Query ]) argument
+    | Scalar_argument : string * 'a scalar_codec -> ('a, [ `Scalar ]) argument
+    | Query_argument :
+        string * 'a Query.t * ('a -> string list) option
+        -> ('a, [ `Query ]) argument
 
-  let arg name codec = Scalar_argument (name, codec)
-  let query_arg name codec = Query_argument (name, codec)
+  let arg name decoder = Scalar_argument (name, { decoder; to_string = None })
+
+  let arg_with_encoder ~to_string name decoder =
+    Scalar_argument (name, { decoder; to_string = Some to_string })
+  ;;
+
+  let query_arg name codec = Query_argument (name, codec, None)
+
+  let query_arg_with_encoder ~to_values name codec =
+    Query_argument (name, codec, Some to_values)
+  ;;
 
   let query_argument : type a kind. (a, kind) argument -> string * a query_codec =
     function
     | Scalar_argument (name, codec) -> name, Scalar_query codec
-    | Query_argument (name, codec) -> name, Array_query codec
+    | Query_argument (name, codec, to_values) -> name, Array_query (codec, to_values)
   ;;
 
   type ('phase, 'handler, 'terminal) uri =
@@ -2008,9 +2034,7 @@ module Make (B : Backend.S) = struct
 
   type (_, _) segment =
     | Static_segment : string -> ('a, 'a) segment
-    | Path_segment :
-        string * (module Parameter.S with type t = 'a)
-        -> ('a -> 'tail, 'tail) segment
+    | Path_segment : string * 'a scalar_codec -> ('a -> 'tail, 'tail) segment
     | Optional_query_segment :
         string * 'a query_codec
         -> ('a option -> 'tail, 'tail) segment
@@ -2100,6 +2124,125 @@ module Make (B : Backend.S) = struct
     ; path = append_segment builder.path (Header_segment declaration)
     }
   ;;
+
+  module Href = struct
+    type error =
+      | Invalid_static_segment of string
+      | Missing_encoder of string
+      | Invalid_path_value of string
+      | Invalid_query_collection of string
+
+    type target = (string, error) Result.t
+
+    let escape ~allowed =
+      String.concat_map ~f:(fun byte ->
+        if allowed byte then
+          String.of_char byte
+        else
+          Printf.sprintf "%%%02X" (Char.to_int byte))
+    ;;
+
+    let encode = escape ~allowed:Contract.uri_unreserved
+    let is_dot_segment segment = String.equal segment "." || String.equal segment ".."
+
+    let static_segment segment =
+      let normalized =
+        String.lowercase segment |> String.substr_replace_all ~pattern:"%2e" ~with_:"."
+      in
+      if Contract.valid_group_prefix_segment segment && not (is_dot_segment normalized)
+      then
+        Ok
+          (escape
+             ~allowed:(fun byte ->
+               Contract.uri_unreserved byte
+               || Contract.uri_sub_delimiter byte
+               || String.mem "%:@" byte)
+             segment)
+      else
+        Error (Invalid_static_segment segment)
+    ;;
+
+    let capture name codec value =
+      match codec.to_string with
+      | None -> Error (Missing_encoder name)
+      | Some to_string ->
+        let value = to_string value in
+        if String.is_empty value || is_dot_segment value then
+          Error (Invalid_path_value name)
+        else
+          Ok (encode value)
+    ;;
+
+    let query_values
+      : type a. string -> a query_codec -> a -> (string list, error) Result.t
+      =
+      fun name codec value ->
+      let field = encode name ^ "=" in
+      let occurrence value = field ^ encode value in
+      match codec with
+      | Scalar_query { to_string = Some to_string; _ } ->
+        Ok [ occurrence (to_string value) ]
+      | Scalar_query { to_string = None; _ } | Array_query (_, None) ->
+        Error (Missing_encoder name)
+      | Array_query (codec, Some to_values) ->
+        let values = to_values value in
+        (match codec.encoding, values with
+         | _, [] -> Error (Invalid_query_collection name)
+         | `Repeated, values -> Ok (List.map values ~f:occurrence)
+         | `Csv, values ->
+           if List.exists values ~f:(fun value -> String.mem value ',') then
+             Error (Invalid_query_collection name)
+           else
+             Ok [ field ^ (List.map values ~f:encode |> String.concat ~sep:",") ])
+    ;;
+
+    let of_uri ?(prefix = []) (type h) (uri : (_, h, target) uri) : h =
+      let open Result.Let_syntax in
+      let add_segment target encode =
+        let%bind segments, query = target in
+        let%map segment = encode () in
+        segment :: segments, query
+      in
+      let add_query target name codec value =
+        let%bind segments, query = target in
+        let%map fields = query_values name codec value in
+        segments, List.rev_append fields query
+      in
+      let rec render
+        : type h. (h, target) path -> (string list * string list, error) Result.t -> h
+        =
+        fun path target ->
+        match path with
+        | End ->
+          let%map segments, query = target in
+          let path = "/" ^ String.concat ~sep:"/" (List.rev segments) in
+          (match query with
+           | [] -> path
+           | _ -> path ^ "?" ^ String.concat ~sep:"&" (List.rev query))
+        | Static (segment, rest) ->
+          render rest (add_segment target (fun () -> static_segment segment))
+        | Param (name, codec, rest) ->
+          fun value ->
+            render rest (add_segment target (fun () -> capture name codec value))
+        | Query (name, codec, rest) ->
+          fun value ->
+            let target =
+              Option.value_map value ~default:target ~f:(add_query target name codec)
+            in
+            render rest target
+        | QueryReq (name, codec, rest) ->
+          fun value -> render rest (add_query target name codec value)
+        | Request_header (_, rest) -> fun _ -> render rest target
+      in
+      let target =
+        List.fold
+          prefix
+          ~init:(Ok ([], []))
+          ~f:(fun target segment -> add_segment target (fun () -> static_segment segment))
+      in
+      render uri.path target
+    ;;
+  end
 
   type ('handler, 'terminal) documented =
     { meth : Method.t

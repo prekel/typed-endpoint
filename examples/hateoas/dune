@@ -1,0 +1,5 @@
+(executable
+ (name hateoas)
+ (libraries base typed-endpoint typed-endpoint-testing yojson)
+ (preprocess
+  (pps ppx_deriving_yojson typed-endpoint-ppx)))

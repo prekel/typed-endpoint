@@ -138,6 +138,32 @@ module Openapi : sig
     val to_string : t -> string
   end
 
+  (** A design-time link to an operation in the same OpenAPI document. *)
+  module Link : sig
+    (** Sources for values of the linked operation's parameters. A response
+        body pointer is a list of unescaped JSON Pointer tokens. The empty
+        list refers to the whole body. *)
+    type value =
+      | Literal of Yojson.Safe.t
+      | Request_path of string
+      | Request_query of string
+      | Response_body of string list
+      | Response_header of string
+
+    type t
+
+    (** [operation_id] names the target operation. Prefix a parameter name with
+        [path.], [query.] or [header.] to disambiguate its location. The link
+        can supply a subset of the target operation's parameters. Strings in
+        [Literal] must be distinguishable from OpenAPI runtime expressions. *)
+    val v
+      :  operation_id:string
+      -> ?parameters:(string * value) list
+      -> ?description:string
+      -> unit
+      -> t
+  end
+
   (** A server on which the described API is available. *)
   module Server : sig
     (** [url] is emitted verbatim and may contain OpenAPI server variables. *)
@@ -770,6 +796,11 @@ module Make (B : Backend.S) : sig
         required OpenAPI response field. *)
     val empty : ?description:string -> unit -> unit t
 
+    (** Adds a named OpenAPI link to this response. The name must be unique
+        within this status and contain only letters, digits, dots, underscores,
+        or hyphens. This declaration affects the OpenAPI document. *)
+    val with_link : name:string -> Openapi.Link.t -> 'a t -> 'a t
+
     (** Adds one required or optional typed header. The resulting response
             value is [(header, body)]; multiple calls nest pairs from the
             outside in and preserve declaration order on the wire. *)
@@ -1002,10 +1033,26 @@ module Make (B : Backend.S) : sig
   (** Associates a path or query name with a typed scalar codec. *)
   val arg : string -> (module Parameter.S with type t = 'a) -> ('a, [ `Scalar ]) argument
 
+  (** Like {!arg}, with an encoder supplying the decoded wire value for {!Href.of_uri}.
+      Its result should be accepted by the decoder. *)
+  val arg_with_encoder
+    :  to_string:('a -> string)
+    -> string
+    -> (module Parameter.S with type t = 'a)
+    -> ('a, [ `Scalar ]) argument
+
   (** Associates a query name with a collection codec and its wire encoding.
       Use [/!] for required values or [/?] for optional values. Collection
       arguments cannot be used with [/:]. *)
   val query_arg : string -> 'a Query.t -> ('a, [ `Query ]) argument
+
+  (** Like {!query_arg}, with an encoder supplying individual decoded elements
+      for {!Href.of_uri}. *)
+  val query_arg_with_encoder
+    :  to_values:('a list -> string list)
+    -> string
+    -> 'a list Query.t
+    -> ('a list, [ `Query ]) argument
 
   (** URI under construction, indexed by its legal declaration phase. *)
   type ('phase, 'handler, 'terminal) uri
@@ -1069,6 +1116,30 @@ module Make (B : Backend.S) : sig
     :  'value Header.t
     -> ([< `Path | `Query | `Header ], 'handler, 'value -> 'terminal) uri
     -> ([ `Header ], 'handler, 'terminal) uri
+
+  (** Builds origin-relative HTTP targets from typed path and query arguments. *)
+  module Href : sig
+    type error =
+      | Invalid_static_segment of string
+      | Missing_encoder of string
+      | Invalid_path_value of string
+      | Invalid_query_collection of string
+
+    type target = (string, error) Result.t
+
+    (** Returns a curried function taking the URI's path and query arguments in
+        declaration order. With no arguments, it returns the target directly.
+        Pass the same [prefix] as the destination group. Name a parameterized
+        URI in a function such as [let pet () = get / "pets" /: id] to use it
+        with both [of_uri] and [documented].
+
+        Encoders supply decoded strings and this function percent-encodes them.
+        An optional [None] is omitted. Captures cannot be empty or dot segments.
+        Present query collections must contain at least one element and CSV
+        elements cannot contain commas. Static segments may contain existing
+        percent escapes. *)
+    val of_uri : ?prefix:string list -> ([< `Path | `Query ], 'args, target) uri -> 'args
+  end
 
   (** Closes URI construction and records endpoint metadata. *)
   val documented
@@ -1144,6 +1215,13 @@ module Make (B : Backend.S) : sig
           } (** The rendered capture names differ from the typed parameters. *)
       | Duplicate_operation_id of string
       (** An explicit OpenAPI operation ID is shared by multiple endpoints. *)
+      | Invalid_response_link of
+          { meth : string
+          ; path : string
+          ; status : int
+          ; name : string
+          ; reason : string
+          }
       | Duplicate_parameter of
           { meth : string
           ; path : string

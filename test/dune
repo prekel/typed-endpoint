@@ -2,6 +2,7 @@
  (name typed_endpoint_test)
  (modules
   invariants
+  hypermedia_test
   bug_regressions
   binary_response_test
   json_schema_test

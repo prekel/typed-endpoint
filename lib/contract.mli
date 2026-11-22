@@ -153,6 +153,36 @@ end
 
 (** Settings used while rendering the OpenAPI document. *)
 module Openapi : sig
+  (** A design-time link to an operation in the same OpenAPI document. *)
+  module Link : sig
+    (** Sources for values of the linked operation's parameters. A response
+        body pointer is a list of unescaped JSON Pointer tokens. The empty
+        list refers to the whole body. *)
+    type value =
+      | Literal of Yojson.Safe.t
+      | Request_path of string
+      | Request_query of string
+      | Response_body of string list
+      | Response_header of string
+
+    type t =
+      { operation_id : string
+      ; parameters : (string * value) list
+      ; description : string option
+      }
+
+    (** [operation_id] names the target operation. Prefix a parameter name with
+        [path.], [query.] or [header.] to disambiguate its location. The link
+        can supply a subset of the target operation's parameters. Strings in
+        [Literal] must be distinguishable from OpenAPI runtime expressions. *)
+    val v
+      :  operation_id:string
+      -> ?parameters:(string * value) list
+      -> ?description:string
+      -> unit
+      -> t
+  end
+
   (** A server on which the described API is available. *)
   module Server : sig
     (** [url] is emitted verbatim and may contain OpenAPI server variables. *)
@@ -264,6 +294,7 @@ type response_payload =
   { metadata : Documentation.t
   ; content : response_content list
   ; headers : response_header list
+  ; links : (string * Openapi.Link.t) list
   }
 
 (** A concrete HTTP status and its wire payload contract. A status may occur at
@@ -345,6 +376,13 @@ module Compile_error : sig
         } (** The rendered capture names differ from the typed path parameters. *)
     | Duplicate_operation_id of string
     (** An explicit OpenAPI [operationId] is reused by another endpoint. *)
+    | Invalid_response_link of
+        { meth : string
+        ; path : string
+        ; status : int
+        ; name : string
+        ; reason : string
+        }
     | Duplicate_parameter of
         { meth : string
         ; path : string
@@ -481,6 +519,10 @@ module Compiled : sig
   (** Returns deduplicated security schemes, sorted by component name. *)
   val security_schemes : t -> Security.Scheme.t list
 end
+
+val valid_group_prefix_segment : string -> bool
+val uri_unreserved : char -> bool
+val uri_sub_delimiter : char -> bool
 
 (** Joins path-prefix segments with slashes. The empty prefix becomes [""], and
     a non-empty prefix receives one leading slash. Segments are not escaped or

@@ -77,6 +77,39 @@ let render_json_schemas schemas =
   | schemas -> yo_obj [ "oneOf", yo_list (List.map schemas ~f:render_schema) ]
 ;;
 
+let render_link (link : Contract.Openapi.Link.t) =
+  let render_value : Contract.Openapi.Link.value -> Yojson.Safe.t = function
+    | Literal value -> value
+    | Request_path name -> yo_str ("$request.path." ^ name)
+    | Request_query name -> yo_str ("$request.query." ^ name)
+    | Response_body [] -> yo_str "$response.body"
+    | Response_body tokens ->
+      let pointer =
+        List.map tokens ~f:(fun token ->
+          String.concat_map token ~f:(function
+            | '~' -> "~0"
+            | '/' -> "~1"
+            | char -> String.of_char char))
+        |> String.concat ~sep:"/"
+      in
+      yo_str ("$response.body#/" ^ pointer)
+    | Response_header name -> yo_str ("$response.header." ^ name)
+  in
+  yo_obj
+    ([ "operationId", yo_str link.operation_id ]
+     @ Option.to_list
+         (Option.map link.description ~f:(fun value -> "description", yo_str value))
+     @
+     if List.is_empty link.parameters then
+       []
+     else
+       [ ( "parameters"
+         , yo_obj
+             (List.map link.parameters ~f:(fun (name, value) -> name, render_value value))
+         )
+       ])
+;;
+
 let render_response_payload (payload : Contract.response_payload) =
   let content =
     List.filter_map payload.content ~f:(function
@@ -103,11 +136,18 @@ let render_response_payload (payload : Contract.response_payload) =
           []
         else
           [ "headers", yo_obj headers ])
+     @ (if List.is_empty content then
+          []
+        else
+          [ "content", yo_obj content ])
      @
-     if List.is_empty content then
+     if List.is_empty payload.links then
        []
      else
-       [ "content", yo_obj content ])
+       [ ( "links"
+         , yo_obj (List.map payload.links ~f:(fun (name, link) -> name, render_link link))
+         )
+       ])
 ;;
 
 let operation_metadata

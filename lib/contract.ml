@@ -112,6 +112,45 @@ module Security = struct
 end
 
 module Openapi = struct
+  module Link = struct
+    type value =
+      | Literal of Yojson.Safe.t
+      | Request_path of string
+      | Request_query of string
+      | Response_body of string list
+      | Response_header of string
+
+    type t =
+      { operation_id : string
+      ; parameters : (string * value) list
+      ; description : string option
+      }
+
+    let v ~operation_id ?(parameters = []) ?description () =
+      { operation_id; parameters; description }
+    ;;
+
+    let equal_value left right =
+      match left, right with
+      | Literal left, Literal right -> Yojson.Safe.equal left right
+      | Request_path left, Request_path right
+      | Request_query left, Request_query right
+      | Response_header left, Response_header right -> String.equal left right
+      | Response_body left, Response_body right -> List.equal String.equal left right
+      | _ -> false
+    ;;
+
+    let equal left right =
+      String.equal left.operation_id right.operation_id
+      && List.equal
+           (fun (left_name, left_value) (right_name, right_value) ->
+              String.equal left_name right_name && equal_value left_value right_value)
+           left.parameters
+           right.parameters
+      && Option.equal String.equal left.description right.description
+    ;;
+  end
+
   module Server = struct
     type t =
       { url : string
@@ -190,6 +229,7 @@ type response_payload =
   { metadata : Documentation.t
   ; content : response_content list
   ; headers : response_header list
+  ; links : (string * Openapi.Link.t) list
   }
 
 type response =
@@ -248,6 +288,13 @@ module Compile_error = struct
         ; captures : string list
         }
     | Duplicate_operation_id of string
+    | Invalid_response_link of
+        { meth : string
+        ; path : string
+        ; status : int
+        ; name : string
+        ; reason : string
+        }
     | Duplicate_parameter of
         { meth : string
         ; path : string
@@ -350,6 +397,14 @@ module Compile_error = struct
       ^ ", captures "
       ^ names captures
     | Duplicate_operation_id operation_id -> "duplicate operationId: " ^ operation_id
+    | Invalid_response_link { meth; path; status; name; reason } ->
+      Printf.sprintf
+        "%s %s response %d has invalid link %s: %s"
+        meth
+        path
+        status
+        name
+        reason
     | Duplicate_parameter { meth; path; kind; name } ->
       let source =
         match kind with
@@ -820,8 +875,19 @@ let merge_payloads primary secondary =
       else
         headers @ [ header ])
   in
+  let links =
+    List.fold secondary.links ~init:primary.links ~f:(fun links ((name, link) as entry) ->
+      if
+        List.exists links ~f:(fun (existing_name, existing_link) ->
+          String.equal name existing_name && Openapi.Link.equal link existing_link)
+      then
+        links
+      else
+        links @ [ entry ])
+  in
   { primary with
     headers
+  ; links
   ; content =
       (if has_text then
          [ Text ]
@@ -908,9 +974,71 @@ let array_schema schema =
   | _ -> false
 ;;
 
+let matches_link_parameter key (parameter : param) =
+  let location =
+    match parameter.kind with
+    | `Path -> "path"
+    | `Query -> "query"
+    | `Header -> "header"
+  in
+  String.equal key parameter.name || String.equal key (location ^ "." ^ parameter.name)
+;;
+
+let validate_response_links ~operations ~add_error ~meth ~path (endpoint : endpoint) =
+  let has_parameter in_location name =
+    List.exists endpoint.params ~f:(fun parameter ->
+      in_location parameter.kind && String.equal parameter.name name)
+  in
+  let is_path = function
+    | `Path -> true
+    | `Query | `Header -> false
+  in
+  let is_query = function
+    | `Query -> true
+    | `Path | `Header -> false
+  in
+  List.iter endpoint.responses ~f:(fun { status; payload } ->
+    let names = Hash_set.create (module String) in
+    List.iter payload.links ~f:(fun (name, (link : Openapi.Link.t)) ->
+      let invalid reason =
+        add_error
+          (Compile_error.Invalid_response_link { meth; path; status; name; reason })
+      in
+      if not (valid_component_name name) then
+        invalid "invalid name";
+      if Hash_set.mem names name then
+        invalid "duplicate name";
+      Hash_set.add names name;
+      let target = Hashtbl.find operations link.operation_id in
+      if Option.is_none target then
+        invalid ("unknown operationId " ^ link.operation_id);
+      let keys = Hash_set.create (module String) in
+      List.iter link.parameters ~f:(fun (key, value) ->
+        if Hash_set.mem keys key then
+          invalid ("duplicate parameter " ^ key);
+        Hash_set.add keys key;
+        Option.iter target ~f:(fun params ->
+          match List.count params ~f:(matches_link_parameter key) with
+          | 0 -> invalid ("unknown target parameter " ^ key)
+          | 1 -> ()
+          | _ -> invalid ("ambiguous target parameter " ^ key));
+        match value with
+        | Openapi.Link.Request_path name when not (has_parameter is_path name) ->
+          invalid ("unknown source path parameter " ^ name)
+        | Request_query name when not (has_parameter is_query name) ->
+          invalid ("unknown source query parameter " ^ name)
+        | Response_header name when not (valid_header_name name) ->
+          invalid ("invalid source header name " ^ name)
+        | Literal _
+        | Request_path _
+        | Request_query _
+        | Response_body _
+        | Response_header _ -> ())))
+;;
+
 let compile (groups : group list) : (Compiled.t, Compile_error.t list) Result.t =
   let routes_seen = Hashtbl.create (module String) in
-  let operation_ids = Hash_set.create (module String) in
+  let operations = Hashtbl.create (module String) in
   let named_schemas = Hashtbl.create (module String) in
   let security_schemes = Hashtbl.create (module String) in
   let errors = ref [] in
@@ -997,10 +1125,10 @@ let compile (groups : group list) : (Compiled.t, Compile_error.t list) Result.t 
                        { meth = route.meth; path; declared; captures }));
               Option.iter endpoint.metadata ~f:(fun metadata ->
                 Option.iter metadata.operation_id ~f:(fun operation_id ->
-                  if Hash_set.mem operation_ids operation_id then
+                  if Hashtbl.mem operations operation_id then
                     add_error (Compile_error.Duplicate_operation_id operation_id)
                   else
-                    Hash_set.add operation_ids operation_id));
+                    Hashtbl.set operations ~key:operation_id ~data:endpoint.params));
               Option.iter (body_limit endpoint.request_body) ~f:(fun max_body_bytes ->
                 if max_body_bytes <= 0 then
                   add_error
@@ -1134,6 +1262,16 @@ let compile (groups : group list) : (Compiled.t, Compile_error.t list) Result.t 
       in
       { Compiled.metadata = group.metadata; routes })
   in
+  List.iter compiled_groups ~f:(fun group ->
+    List.iter group.Compiled.routes ~f:(fun route ->
+      Option.iter
+        route.endpoint
+        ~f:
+          (validate_response_links
+             ~operations
+             ~add_error
+             ~meth:route.meth
+             ~path:route.path)));
   match List.rev !errors with
   | [] ->
     let schemas =
