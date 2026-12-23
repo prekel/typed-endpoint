@@ -19,5 +19,10 @@ Opium-приложения есть отдельное [руководство �
 Построение URL и OpenAPI Links из одной декларации перехода описано в
 [ADR 0003](adr/0003-typed-hypermedia-relations.md).
 
+[ADR 0004](adr/0004-extensible-openapi-codegen.md) предлагает общий контракт,
+внешние типы DTO и композицию генераторов для OpenAPI-first.
+В [руководстве по JSON-фильтрам](openapi_filter_codegen.md) показано, как
+использовать `x-domain` и `typed-sql` с текущей версией библиотеки.
+
 Явные преобразования Domain ↔ DTO для обоих режимов описаны в
 [руководстве по mapping](mapping.md).
