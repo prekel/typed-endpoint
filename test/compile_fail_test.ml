@@ -58,6 +58,9 @@ let () =
     ; wrong_collection_handler
     ; wrong_collection_path
     ; wrong_schema_mapper
+    ; wrong_relation_value
+    ; wrong_relation_body
+    ; wrong_relation_snapshot
     ] ->
     let include_directories =
       List.map [ core_interface; testing_interface ] ~f:Stdlib.Filename.dirname
@@ -89,6 +92,12 @@ let () =
       ~fixture:wrong_collection_handler
       ~expected:"int list";
     require_failure ~include_directories ~fixture:wrong_collection_path ~expected:"Scalar";
-    require_failure ~include_directories ~fixture:wrong_schema_mapper ~expected:"string"
-  | _ -> Stdlib.failwith "expected two library interfaces and nine compile-fail fixtures"
+    require_failure ~include_directories ~fixture:wrong_schema_mapper ~expected:"string";
+    require_failure ~include_directories ~fixture:wrong_relation_value ~expected:"int";
+    require_failure
+      ~include_directories
+      ~fixture:wrong_relation_body
+      ~expected:"Response.t";
+    require_failure ~include_directories ~fixture:wrong_relation_snapshot ~expected:" * "
+  | _ -> Stdlib.failwith "expected library interfaces and compile-fail fixtures"
 ;;

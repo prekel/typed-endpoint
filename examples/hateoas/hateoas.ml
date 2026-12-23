@@ -34,7 +34,10 @@ module Tasks = struct
 end
 
 let prefix = [ "api" ]
-let project_id = arg_with_encoder ~to_string:Int.to_string "projectId" (Parameter.int ())
+let project_id = arg "projectId" (Parameter.int ())
+let project_id_ref = Relation.Param.path project_id
+let get_project_operation = Operation.v ~operation_id:"getProject" ()
+let list_tasks_operation = Operation.v ~operation_id:"listTasks" ()
 let project () = get / "projects" /: project_id
 let tasks () = project () / "tasks"
 
@@ -43,35 +46,39 @@ let link = function
   | Error _ -> failwith "Invalid project link"
 ;;
 
-let same_project operation_id =
-  Openapi.Link.v ~operation_id ~parameters:[ "projectId", Request_path "projectId" ] ()
+let tasks_link =
+  Relation.v
+    ~name:"tasks"
+    ~target:list_tasks_operation
+    [ Relation.parameter ~target:project_id_ref (Relation.Source.request project_id_ref) ]
+;;
+
+let project_link =
+  Relation.v
+    ~name:"project"
+    ~target:get_project_operation
+    [ Relation.parameter ~target:project_id_ref (Relation.Source.request project_id_ref) ]
 ;;
 
 let get_project =
   project ()
-  |> documented ~operation_id:"getProject"
+  |> documented ~operation:get_project_operation
   |> accepts Request.empty
   |> returns
-       (case
-          `OK
-          (Response.json (module Project)
-           |> Response.with_link ~name:"tasks" (same_project "listTasks")))
-  ==> fun id ok () () ->
-  let tasks = Href.of_uri ~prefix (tasks ()) id |> link in
+       (case `OK (Response.json (module Project) |> Response.with_relation tasks_link))
+  ==> fun id ok scope () ->
+  let tasks = Relation.href scope ~case:ok tasks_link |> link in
   respond ok { Project.id; links = { tasks } }
 ;;
 
 let list_tasks =
   tasks ()
-  |> documented ~operation_id:"listTasks"
+  |> documented ~operation:list_tasks_operation
   |> accepts Request.empty
   |> returns
-       (case
-          `OK
-          (Response.json (module Tasks)
-           |> Response.with_link ~name:"project" (same_project "getProject")))
-  ==> fun id ok () () ->
-  let project = Href.of_uri ~prefix (project ()) id |> link in
+       (case `OK (Response.json (module Tasks) |> Response.with_relation project_link))
+  ==> fun _id ok scope () ->
+  let project = Relation.href scope ~case:ok project_link |> link in
   respond ok { Tasks.items = [ "Read the project brief" ]; links = { project } }
 ;;
 
@@ -80,7 +87,7 @@ let () =
     compile_exn
       [ Group.make_with_context
           ~prefix
-          ~context:(Context.return ())
+          ~context:Relation.context
           [ get_project; list_tasks ]
       ]
   in

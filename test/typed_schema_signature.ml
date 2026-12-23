@@ -1,7 +1,8 @@
 open! Base
 open Typed_endpoint
 
-type 'a t = { value : 'a } [@@deriving jsonschema { no_yojson = true }]
+type 'a t = { value : 'a [@key "wire"] }
+[@@deriving to_yojson, jsonschema { fields = true }]
 
 let int_schema : int t Json_schema.t = t_jsonschema
 let string_schema : string t Json_schema.t = t_jsonschema
@@ -27,3 +28,5 @@ let string_mutable_schema : string mutable_record Json_schema.t =
 
 let int_ref_schema : int ref_alias Json_schema.t = ref_alias_jsonschema
 let string_ref_schema : string ref_alias Json_schema.t = ref_alias_jsonschema
+let int_field : (int t, int) Json_field.t = t_field_value ()
+let string_field : (string t, string) Json_field.t = t_field_value ()

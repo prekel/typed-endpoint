@@ -5,7 +5,8 @@ open! Base
 open Typed_endpoint
 
 (** Generic DTO shape used to check the type index of generated schemas. *)
-type 'a t = { value : 'a } [@@deriving jsonschema { no_yojson = true }]
+type 'a t = { value : 'a [@key "wire"] }
+[@@deriving to_yojson, jsonschema { fields = true }]
 
 (** Schema specialization for integer payloads. *)
 val int_schema : int t Json_schema.t
@@ -46,3 +47,9 @@ val string_mutable_schema : string mutable_record Json_schema.t
 val int_ref_schema : int ref_alias Json_schema.t
 
 val string_ref_schema : string ref_alias Json_schema.t
+
+(** Checks that the generated selector retains the integer field type. *)
+val int_field : (int t, int) Json_field.t
+
+(** Checks that the same generated selector also specializes to strings. *)
+val string_field : (string t, string) Json_field.t

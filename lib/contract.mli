@@ -376,6 +376,12 @@ module Compile_error : sig
         } (** The rendered capture names differ from the typed path parameters. *)
     | Duplicate_operation_id of string
     (** An explicit OpenAPI [operationId] is reused by another endpoint. *)
+    | Conflicting_operation_id of
+        { meth : string
+        ; path : string
+        }
+    (** The endpoint declares both a typed operation reference and an explicit
+        OpenAPI operation ID. *)
     | Invalid_response_link of
         { meth : string
         ; path : string

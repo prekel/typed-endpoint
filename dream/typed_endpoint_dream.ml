@@ -16,10 +16,15 @@ module Io = struct
     end)
 end
 
+type segment =
+  | Literal of string
+  | Capture of string
+  | Wildcard
+
 type route =
   { meth : Typed_endpoint.Method.t
-  ; path : string
-  ; handler : req -> resp io
+  ; path : segment list
+  ; handler : Dream.handler
   }
 
 type app_builder = route list
@@ -27,25 +32,42 @@ type app_builder = route list
 let empty = []
 let combine = List.append
 
+let parse_segment segment =
+  if String.is_prefix segment ~prefix:":" then
+    Capture segment
+  else if String.equal segment "**" then
+    Wildcard
+  else
+    Literal (Dream.from_percent_encoded segment)
+;;
+
+let native_segment = function
+  | Capture segment -> segment
+  | Wildcard -> "**"
+  | Literal value ->
+    (* Dispatch has already checked the exact literal. Dream has no syntax
+       for these literals, so reserve a name outside the typed capture grammar
+       when binding the real parameters for Dream.param. *)
+    if
+      String.mem value '/'
+      || String.is_prefix value ~prefix:":"
+      || String.is_prefix value ~prefix:"*"
+    then
+      ":@literal"
+    else
+      value
+;;
+
 let route meth path handler =
-  let path =
-    String.split path ~on:'/'
-    |> List.map ~f:(fun segment ->
-      if String.is_prefix segment ~prefix:":" || String.is_prefix segment ~prefix:"*" then
-        segment
-      else (
-        let decoded = Dream.from_percent_encoded segment in
-        if
-          String.mem decoded '/'
-          || String.is_prefix decoded ~prefix:":"
-          || String.is_prefix decoded ~prefix:"*"
-        then
-          segment
-        else
-          decoded))
-    |> String.concat ~sep:"/"
+  let rec parse = function
+    | [] -> []
+    | [ "" ] -> [ Literal "" ]
+    | "" :: rest -> parse rest
+    | segment :: rest -> parse_segment segment :: parse rest
   in
-  [ { meth; path; handler } ]
+  let path = parse (String.split path ~on:'/') in
+  let pattern = "/" ^ String.concat ~sep:"/" (List.map path ~f:native_segment) in
+  [ { meth; path; handler = Dream.router [ Dream.any pattern handler ] } ]
 ;;
 
 let param = Dream.param
@@ -111,46 +133,39 @@ let respond_json ?status ?(pretty = false) json =
     ()
 ;;
 
-let dream_method : Typed_endpoint.Method.t -> Dream.method_ = function
-  | `GET -> `GET
-  | `POST -> `POST
-  | `PUT -> `PUT
-  | `DELETE -> `DELETE
-  | `PATCH -> `PATCH
-  | `HEAD -> `HEAD
-  | `CONNECT -> `CONNECT
-  | `OPTIONS -> `OPTIONS
-  | `TRACE -> `TRACE
-  | `Other method_ -> `Method method_
+let rec matches_path pattern path =
+  match pattern, path with
+  | [], [] | [ Wildcard ], _ :: _ -> true
+  | Literal literal :: pattern, value :: path ->
+    String.equal literal value && matches_path pattern path
+  | Capture _ :: pattern, value :: path ->
+    (not (String.is_empty value)) && matches_path pattern path
+  | _ -> false
 ;;
 
-let rec add_route_by_path grouped route =
-  match grouped with
-  | [] -> [ route.path, [ route ] ]
-  | (path, routes) :: tail when String.equal path route.path ->
-    (path, routes @ [ route ]) :: tail
-  | group :: tail -> group :: add_route_by_path tail route
-;;
-
-let router routes =
-  List.fold routes ~init:[] ~f:add_route_by_path
-  |> List.map ~f:(fun (path, routes) ->
-    Dream.any path (fun request ->
-      match
-        List.find routes ~f:(fun route ->
-          Dream.methods_equal (Dream.method_ request) (dream_method route.meth))
-      with
-      | Some route -> route.handler request
-      | None ->
-        let allow =
-          routes
-          |> List.map ~f:(fun route -> method_to_string route.meth)
-          |> List.dedup_and_sort ~compare:String.compare
-          |> String.concat ~sep:", "
-        in
-        Dream.respond
-          ~code:405
-          ~headers:[ "allow", allow; "content-type", "text/plain; charset=utf-8" ]
-          "Method not allowed"))
-  |> Dream.router
+let router routes request =
+  (* Dream 1.0.0~alpha8 keeps the remaining path here when mounted below a prefix. *)
+  let path = (Dream.path [@alert "-deprecated"]) request in
+  let meth = Dream.method_to_string (Dream.method_ request) in
+  let rec dispatch allowed = function
+    | [] when List.is_empty allowed -> Dream.empty `Not_Found
+    | [] ->
+      let allow =
+        List.dedup_and_sort allowed ~compare:String.compare |> String.concat ~sep:", "
+      in
+      Dream.respond
+        ~code:405
+        ~headers:[ "allow", allow; "content-type", "text/plain; charset=utf-8" ]
+        "Method not allowed"
+    | route :: rest ->
+      if matches_path route.path path then (
+        let candidate = method_to_string route.meth in
+        if String.equal candidate meth then
+          route.handler request
+        else
+          dispatch (candidate :: allowed) rest)
+      else
+        dispatch allowed rest
+  in
+  dispatch [] routes
 ;;

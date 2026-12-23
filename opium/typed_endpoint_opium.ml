@@ -81,10 +81,24 @@ let route (m : Typed_endpoint.Method.t) (path : string) (h : req -> resp Lwt.t)
   : app_builder
   =
   let path =
-    String.concat_map path ~f:(function
-      | '{' -> "%7B"
-      | '}' -> "%7D"
-      | c -> String.of_char c)
+    String.split path ~on:'/'
+    |> List.map ~f:(fun segment ->
+      if String.is_prefix segment ~prefix:":" || String.is_prefix segment ~prefix:"*" then
+        segment
+      else (
+        (* Opium compares static segments against the canonical Uri.path. *)
+        let normalized =
+          Uri.of_string ("/" ^ segment) |> Uri.path |> fun path ->
+          String.drop_prefix path 1
+        in
+        if
+          String.is_prefix normalized ~prefix:":"
+          || String.is_prefix normalized ~prefix:"*"
+        then
+          segment
+        else
+          normalized))
+    |> String.concat ~sep:"/"
   in
   [ { meth = m; path; handler = h } ]
 ;;

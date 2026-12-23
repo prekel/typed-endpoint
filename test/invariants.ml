@@ -1026,6 +1026,24 @@ let%expect_test "group prefixes must contain canonical static segments" =
   [%expect {| invalid group prefix segment: /v1 |}]
 ;;
 
+let%test_unit "a standalone encoded slash cannot become a path separator" =
+  let route =
+    get / "items" / "%2F"
+    |> documented
+    |> accepts Request.empty
+    |> returns (case `OK (Response.empty ()))
+    ==> fun ok () () -> respond ok ()
+  in
+  assert (
+    match compile [ group [ route ] ] with
+    | Error [ Compile_error.Invalid_route_path { path = "/items/%2F"; _ } ] -> true
+    | _ -> false);
+  assert (
+    match compile [ Group.make ~prefix:[ "%2f" ] [] ] with
+    | Error [ Compile_error.Invalid_group_prefix_segment "%2f" ] -> true
+    | _ -> false)
+;;
+
 let%expect_test "typed routes reject wildcards and undeclared captures" =
   let route segment =
     let ok = case `OK (Response.text ~description:"Response" ()) in

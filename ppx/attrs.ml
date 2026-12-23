@@ -550,5 +550,6 @@ let args () =
     +> flag "polymorphic_variant_tuple"
     +> flag "ocaml_doc"
     +> arg "strict" (ebool __)
-    +> arg "no_yojson" (ebool __))
+    +> arg "no_yojson" (ebool __)
+    +> arg "fields" (ebool __))
 ;;

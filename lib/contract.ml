@@ -288,6 +288,10 @@ module Compile_error = struct
         ; captures : string list
         }
     | Duplicate_operation_id of string
+    | Conflicting_operation_id of
+        { meth : string
+        ; path : string
+        }
     | Invalid_response_link of
         { meth : string
         ; path : string
@@ -398,6 +402,8 @@ module Compile_error = struct
       ^ ", captures "
       ^ names captures
     | Duplicate_operation_id operation_id -> "duplicate operationId: " ^ operation_id
+    | Conflicting_operation_id { meth; path } ->
+      Printf.sprintf "%s %s declares both operation and operation_id" meth path
     | Invalid_response_link { meth; path; status; name; reason } ->
       Printf.sprintf
         "%s %s response %d has invalid link %s: %s"
@@ -542,6 +548,7 @@ let valid_static_segment segment =
       | c -> Char.to_int c > 32 && Char.to_int c <> 127 && loop (index + 1))
   in
   (not (String.is_empty segment))
+  && (not (String.Caseless.equal segment "%2F"))
   && (not (String.equal segment "."))
   && (not (String.equal segment ".."))
   && loop 0

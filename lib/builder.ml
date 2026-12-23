@@ -482,6 +482,31 @@ module Query = struct
   ;;
 end
 
+let fresh_declaration_id =
+  let next = Stdlib.Atomic.make 0 in
+  fun () -> Stdlib.Atomic.fetch_and_add next 1
+;;
+
+module Operation = struct
+  type t =
+    { id : int
+    ; operation_id : string
+    }
+
+  let v ~operation_id () = { id = fresh_declaration_id (); operation_id }
+end
+
+module Json_field = struct
+  type ('record, 'field) t = string list
+
+  let root = []
+  let compose outer inner = outer @ inner
+
+  module Deriver = struct
+    let field key _get = [ key ]
+  end
+end
+
 module Header = struct
   module type S = sig
     type t
@@ -574,14 +599,18 @@ module Header = struct
   ;;
 
   type _ t =
-    | Required : string * (module S with type t = 'a) -> 'a t
-    | Optional : string * (module S with type t = 'a) -> 'a option t
+    | Required : int * string * (module S with type t = 'a) -> 'a t
+    | Optional : int * string * (module S with type t = 'a) -> 'a option t
 
-  let required name codec = Required (name, codec)
-  let optional name codec = Optional (name, codec)
+  let required name codec = Required (fresh_declaration_id (), name, codec)
+  let optional name codec = Optional (fresh_declaration_id (), name, codec)
 
   let name : type a. a t -> string = function
-    | Required (name, _) | Optional (name, _) -> name
+    | Required (_, name, _) | Optional (_, name, _) -> name
+  ;;
+
+  let id : type a. a t -> int = function
+    | Required (id, _, _) | Optional (id, _, _) -> id
   ;;
 end
 
@@ -708,6 +737,111 @@ module Make (B : Backend.S) = struct
   module Io = B.Io
   open Io.Let_syntax
 
+  type 'a scalar_codec =
+    { id : int
+    ; decoder : (module Parameter.S with type t = 'a)
+    ; to_string : ('a -> string) option
+    }
+
+  type 'a query_codec =
+    | Scalar_query of 'a scalar_codec
+    | Array_query of int * 'a Query.t * ('a -> string list) option
+
+  type (_, _) argument =
+    | Scalar_argument : string * 'a scalar_codec -> ('a, [ `Scalar ]) argument
+    | Query_argument :
+        string * int * 'a Query.t * ('a -> string list) option
+        -> ('a, [ `Query ]) argument
+
+  let arg name decoder =
+    Scalar_argument (name, { id = fresh_declaration_id (); decoder; to_string = None })
+  ;;
+
+  let arg_with_encoder ~to_string name decoder =
+    Scalar_argument
+      (name, { id = fresh_declaration_id (); decoder; to_string = Some to_string })
+  ;;
+
+  let query_arg name codec = Query_argument (name, fresh_declaration_id (), codec, None)
+
+  let query_arg_with_encoder ~to_values name codec =
+    Query_argument (name, fresh_declaration_id (), codec, Some to_values)
+  ;;
+
+  let query_argument : type a kind. (a, kind) argument -> string * a query_codec =
+    function
+    | Scalar_argument (name, codec) -> name, Scalar_query codec
+    | Query_argument (name, id, codec, to_values) ->
+      name, Array_query (id, codec, to_values)
+  ;;
+
+  type wire_value =
+    | Absent
+    | Scalar of string
+    | Collection of string list
+
+  type parameter_key =
+    { id : int
+    ; name : string
+    ; location : [ `Path | `Query ]
+    ; required : bool
+    }
+
+  let equal_parameter left right =
+    left.id = right.id
+    && String.equal left.name right.name
+    && Poly.equal left.location right.location
+    && Bool.equal left.required right.required
+  ;;
+
+  type 'a relation_parameter =
+    { key : parameter_key
+    ; encode : 'a -> wire_value option
+    }
+
+  type source =
+    | From_request of parameter_key
+    | From_body of string list
+    | From_header of int * string
+    | Constant of Yojson.Safe.t
+
+  type binding =
+    { target : parameter_key
+    ; source : source
+    ; require_source : bool
+    }
+
+  type relation_spec =
+    { id : int
+    ; name : string
+    ; operation : Operation.t
+    ; bindings : binding list
+    ; lifted_headers : int list
+    }
+
+  type 'response relation = relation_spec
+
+  type route_parameter =
+    { key : parameter_key
+    ; encoding : Query.encoding option
+    ; read : B.req -> (wire_value, string) Result.t
+    ; prepare : wire_value -> (unit, string) Result.t
+    }
+
+  type destination =
+    { operation : Operation.t option
+    ; meth : Method.t
+    ; path : string
+    ; params : route_parameter list
+    }
+
+  type relation_scope =
+    { request : B.req
+    ; params : route_parameter list
+    ; catalogue : destination list
+    ; cases : int list
+    }
+
   module Response = struct
     type _ payload =
       | Json : (module Response_payload.S with type t = 'a) -> 'a payload
@@ -723,6 +857,7 @@ module Make (B : Backend.S) = struct
           -> 'a t
       | With_header : 'header Header.t * 'body t -> ('header * 'body) t
       | With_link : string * Openapi.Link.t * 'a t -> 'a t
+      | With_relation : 'a relation * 'a t -> 'a t
 
     let json
       : type a. ?description:string -> (module Response_payload.S with type t = a) -> a t
@@ -751,6 +886,7 @@ module Make (B : Backend.S) = struct
 
     let with_link ~name link response = With_link (name, link, response)
     let with_header header response = With_header (header, response)
+    let with_relation relation response = With_relation (relation, response)
 
     type (+'status, 'a) case_data =
       { id : int
@@ -770,7 +906,9 @@ module Make (B : Backend.S) = struct
       | Decode_error_reply of Decode_error.t
 
     type (+'status, 'a) case =
-      { make_reply : 'a -> reply }
+      { data : ('status, 'a) case_data
+      ; make_reply : 'a -> reply
+      }
       constraint 'status = [< Status.t ]
 
     type ('handler, 'terminal) cases =
@@ -778,14 +916,9 @@ module Make (B : Backend.S) = struct
       ; apply : 'handler -> 'terminal
       }
 
-    let fresh_case_id =
-      let next = Stdlib.Atomic.make 0 in
-      fun () -> Stdlib.Atomic.fetch_and_add next 1
-    ;;
-
     let case status response =
-      let data = { id = fresh_case_id (); status; response } in
-      let responder = { make_reply = (fun value -> Reply (data, value)) } in
+      let data = { id = fresh_declaration_id (); status; response } in
+      let responder = { data; make_reply = (fun value -> Reply (data, value)) } in
       { declarations = One_case (Declared_case data)
       ; apply = (fun handler -> handler responder)
       }
@@ -922,13 +1055,16 @@ module Make (B : Backend.S) = struct
           -> declared_response
 
     type 'a t =
-      { resolve : B.req -> ('a, rejection) Result.t B.io
+      { resolve : relation_scope -> ('a, rejection) Result.t B.io
       ; responses : declared_response list
       ; security : Security.requirement list
       }
 
     let request =
-      { resolve = (fun request -> return (Ok request)); responses = []; security = [] }
+      { resolve = (fun scope -> return (Ok scope.request))
+      ; responses = []
+      ; security = []
+      }
     ;;
 
     let return value =
@@ -994,7 +1130,7 @@ module Make (B : Backend.S) = struct
     let of_request resolve =
       { Context.resolve =
           (fun request ->
-            let%map dependency = resolve request in
+            let%map dependency = resolve request.request in
             Ok dependency)
       ; responses = []
       ; security = []
@@ -1005,7 +1141,7 @@ module Make (B : Backend.S) = struct
   module Guard = struct
     let v ?(security = []) ~status ~response ~check () =
       let resolve request =
-        let%map result = check request in
+        let%map result = check request.request in
         Result.map_error result ~f:(fun error ->
           Context.Rejected { status; response; error })
       in
@@ -1056,58 +1192,69 @@ module Make (B : Backend.S) = struct
     ;;
   end
 
-  type 'a scalar_codec =
-    { decoder : (module Parameter.S with type t = 'a)
-    ; to_string : ('a -> string) option
-    }
-
-  type 'a query_codec =
-    | Scalar_query of 'a scalar_codec
-    | Array_query of 'a Query.t * ('a -> string list) option
-
   let query_schema : type a. a query_codec -> a Json_schema.t = function
     | Scalar_query { decoder = (module P); _ } -> P.t_jsonschema
-    | Array_query (query, _) -> query.schema
+    | Array_query (_, query, _) -> query.schema
   ;;
 
   let query_encoding : type a. a query_codec -> Query.encoding option = function
     | Scalar_query _ -> None
-    | Array_query (query, _) -> Some query.Query.encoding
+    | Array_query (_, query, _) -> Some query.Query.encoding
   ;;
 
-  let parse_query
-    : type a.
-      name:string -> a query_codec -> string list -> (a option, Decode_error.t) Result.t
-    =
-    fun ~name codec values ->
-    match values with
-    | [] -> Ok None
-    | _ ->
-      let duplicate =
-        match codec with
-        | Scalar_query _ -> List.length values > 1
-        | Array_query ({ encoding = `Csv; _ }, _) -> List.length values > 1
-        | Array_query ({ encoding = `Repeated; _ }, _) -> false
-      in
-      if duplicate then
-        Error (Decode_error.Duplicate_parameter { source = `Query; name })
-      else (
-        let result =
-          match codec with
-          | Scalar_query { decoder = (module P); _ } -> P.of_string (List.hd_exn values)
-          | Array_query (query, _) ->
-            let values =
-              match query.encoding with
-              | `Csv -> String.split (List.hd_exn values) ~on:','
-              | `Repeated -> values
-            in
-            query.of_values values
-        in
-        result
-        |> Result.map ~f:Option.some
-        |> Result.map_error ~f:(fun error ->
-          Decode_error.Invalid_parameter
-            { source = `Query; name; value = List.hd_exn values; error }))
+  let query_shape : type a. a query_codec -> string list -> (wire_value, unit) Result.t =
+    fun codec values ->
+    match codec, values with
+    | _, [] -> Ok Absent
+    | Scalar_query _, [ value ] -> Ok (Scalar value)
+    | Array_query (_, { encoding = `Csv; _ }, _), [ value ] ->
+      Ok (Collection (String.split value ~on:','))
+    | Array_query (_, { encoding = `Repeated; _ }, _), values -> Ok (Collection values)
+    | _ -> Error ()
+  ;;
+
+  let decode_query : type a. a query_codec -> wire_value -> (a option, string) Result.t =
+    fun codec value ->
+    match codec, value with
+    | _, Absent -> Ok None
+    | Scalar_query { decoder = (module P); _ }, Scalar value ->
+      Result.map (P.of_string value) ~f:Option.some
+    | Array_query (_, query, _), Collection values ->
+      Result.map (query.of_values values) ~f:Option.some
+    | _ -> Error "incompatible query representation"
+  ;;
+
+  let parse_query ~name codec values =
+    match query_shape codec values with
+    | Error () -> Error (Decode_error.Duplicate_parameter { source = `Query; name })
+    | Ok wire ->
+      decode_query codec wire
+      |> Result.map_error ~f:(fun error ->
+        Decode_error.Invalid_parameter
+          { source = `Query; name; value = List.hd_exn values; error })
+  ;;
+
+  let path_key name (codec : _ scalar_codec) =
+    { id = codec.id; name; location = `Path; required = true }
+  ;;
+
+  let query_key name ~required (type a) (codec : a query_codec) =
+    let id =
+      match codec with
+      | Scalar_query codec -> codec.id
+      | Array_query (id, _, _) -> id
+    in
+    { id; name; location = `Query; required }
+  ;;
+
+  let encode_scalar (codec : _ scalar_codec) =
+    Option.map codec.to_string ~f:(fun encode value -> Scalar (encode value))
+  ;;
+
+  let encode_query : type a. a query_codec -> (a -> wire_value) option = function
+    | Scalar_query codec -> encode_scalar codec
+    | Array_query (_, _, encode) ->
+      Option.map encode ~f:(fun encode value -> Collection (encode value))
   ;;
 
   type (_, _) path =
@@ -1117,6 +1264,46 @@ module Make (B : Backend.S) = struct
     | Query : string * 'q query_codec * ('h, 'f) path -> ('q option -> 'h, 'f) path
     | QueryReq : string * 'q query_codec * ('h, 'f) path -> ('q -> 'h, 'f) path
     | Request_header : 'header Header.t * ('h, 'f) path -> ('header -> 'h, 'f) path
+
+  let absent_parameter key =
+    if key.required then
+      Error "required parameter has no value"
+    else
+      Ok ()
+  ;;
+
+  let rec route_parameters : type h f. (h, f) path -> route_parameter list = function
+    | End -> []
+    | Static (_, rest) -> route_parameters rest
+    | Request_header (_, rest) -> route_parameters rest
+    | Param (name, codec, rest) ->
+      let key = path_key name codec in
+      let (module P) = codec.decoder in
+      let prepare = function
+        | Scalar value -> Result.map (P.of_string value) ~f:ignore
+        | Absent -> absent_parameter key
+        | Collection _ -> Error "expected a scalar path value"
+      in
+      let read req = Ok (Scalar (B.param req name)) in
+      { key; encoding = None; read; prepare } :: route_parameters rest
+    | Query (name, codec, rest) ->
+      route_query name ~required:false codec :: route_parameters rest
+    | QueryReq (name, codec, rest) ->
+      route_query name ~required:true codec :: route_parameters rest
+
+  and route_query : type a. string -> required:bool -> a query_codec -> route_parameter =
+    fun name ~required codec ->
+    let key = query_key name ~required codec in
+    let prepare = function
+      | Absent -> absent_parameter key
+      | value -> Result.map (decode_query codec value) ~f:ignore
+    in
+    let read req =
+      query_shape codec (B.query req name)
+      |> Result.map_error ~f:(fun () -> "duplicate query parameter")
+    in
+    { key; encoding = query_encoding codec; read; prepare }
+  ;;
 
   let path_to_string : type h f. (h, f) path -> string =
     fun p ->
@@ -1189,7 +1376,7 @@ module Make (B : Backend.S) = struct
     | Request_header (header, rest) ->
       let name = Header.name header in
       (match header with
-       | Header.Required (_, (module H)) ->
+       | Header.Required (_, _, (module H)) ->
          (match B.header req0 name with
           | None -> Error (Decode_error.Missing_parameter { source = `Header; name })
           | Some raw ->
@@ -1199,7 +1386,7 @@ module Make (B : Backend.S) = struct
                  (Decode_error.Invalid_parameter
                     { source = `Header; name; value = raw; error })
              | Ok value -> apply_path rest (handler value) req0))
-       | Header.Optional (_, (module H)) ->
+       | Header.Optional (_, _, (module H)) ->
          (match B.header req0 name with
           | None -> apply_path rest (handler None) req0
           | Some raw ->
@@ -1308,9 +1495,9 @@ module Make (B : Backend.S) = struct
   let encode_response_header : type a. a Header.t -> a -> (string * string) option =
     fun header value ->
     match header with
-    | Header.Required (name, (module H)) ->
+    | Header.Required (_, name, (module H)) ->
       Some (validate_response_header name (H.to_string value))
-    | Header.Optional (name, (module H)) ->
+    | Header.Optional (_, name, (module H)) ->
       Option.map value ~f:(fun value -> validate_response_header name (H.to_string value))
   ;;
 
@@ -1320,7 +1507,8 @@ module Make (B : Backend.S) = struct
     let rec render : type a. (string * string) list -> a Response.t -> a -> B.resp B.io =
       fun headers spec value ->
       match spec with
-      | Response.With_link (_, _, response) -> render headers response value
+      | Response.With_link (_, _, response) | Response.With_relation (_, response) ->
+        render headers response value
       | Response.With_header (header, response) ->
         let header = encode_response_header header (fst value) in
         let headers = Option.to_list header @ headers in
@@ -1448,6 +1636,122 @@ module Make (B : Backend.S) = struct
     respond_ok_with_status ~status response error
   ;;
 
+  let parameter_name key =
+    (match key.location with
+     | `Path -> "path."
+     | `Query -> "query.")
+    ^ key.name
+  ;;
+
+  let openapi_relation relation =
+    let parameters =
+      List.map relation.bindings ~f:(fun { target; source; _ } ->
+        let value : Openapi.Link.value =
+          match source with
+          | From_request { location = `Path; name; _ } -> Request_path name
+          | From_request { location = `Query; name; _ } -> Request_query name
+          | From_body tokens -> Response_body tokens
+          | From_header (_, name) -> Response_header name
+          | Constant json -> Literal json
+        in
+        parameter_name target, value)
+    in
+    Openapi.Link.v ~operation_id:relation.operation.operation_id ~parameters ()
+  ;;
+
+  let response_relations response =
+    let rec loop : type a. bool -> a Response.t -> (relation_spec * bool) list =
+      fun below_header -> function
+        | Response.With_link (_, _, response) -> loop below_header response
+        | Response.With_header (_, response) -> loop true response
+        | Response.With_relation (relation, response) ->
+          (relation, below_header) :: loop below_header response
+        | Response.Payload _ -> []
+    in
+    loop false response
+  ;;
+
+  let rec response_sources : type a. a Response.t -> int list * bool = function
+    | Response.With_link (_, _, response) | Response.With_relation (_, response) ->
+      response_sources response
+    | Response.With_header (header, response) ->
+      let ids, json = response_sources response in
+      Header.id header :: ids, json
+    | Response.Payload { payload = Json _; _ } -> [], true
+    | Response.Payload _ -> [], false
+  ;;
+
+  let expression_literal value =
+    let expression s =
+      List.mem [ "$url"; "$method"; "$statusCode" ] s ~equal:String.equal
+      || List.exists [ "$request."; "$response." ] ~f:(fun prefix ->
+        match String.chop_prefix s ~prefix with
+        | None -> false
+        | Some source ->
+          String.equal source "body"
+          || String.equal source "body#"
+          || String.is_prefix source ~prefix:"body#/"
+          || List.exists [ "path."; "query."; "header." ] ~f:(fun prefix ->
+            String.is_prefix source ~prefix && String.length source > String.length prefix))
+    in
+    expression value
+    || List.exists
+         (List.tl_exn (String.split value ~on:'{'))
+         ~f:(fun part ->
+           match String.lsplit2 part ~on:'}' with
+           | Some (candidate, _) -> expression candidate
+           | None -> false)
+  ;;
+
+  let find_destination catalogue (operation : Operation.t) =
+    List.find catalogue ~f:(fun (destination : destination) ->
+      Option.exists destination.operation ~f:(fun declared -> declared.id = operation.id))
+  ;;
+
+  let find_parameter params key =
+    List.find params ~f:(fun (param : route_parameter) -> equal_parameter param.key key)
+  ;;
+
+  let validate_relations ~catalogue ~params ~meth ~path ~status response =
+    let headers, has_json = response_sources response in
+    List.concat_map (response_relations response) ~f:(fun (relation, below_header) ->
+      let errors = ref [] in
+      let invalid reason =
+        errors
+        := Contract.Compile_error.Invalid_response_link
+             { meth; path; status; name = relation.name; reason }
+           :: !errors
+      in
+      if below_header || not (List.equal Int.equal headers relation.lifted_headers) then
+        invalid "relation does not match the response header wrappers";
+      List.iter relation.bindings ~f:(fun binding ->
+        let invalid reason = invalid (parameter_name binding.target ^ ": " ^ reason) in
+        match binding.source with
+        | From_request key when Option.is_none (find_parameter params key) ->
+          invalid ("foreign source parameter " ^ parameter_name key)
+        | From_header (id, name) when not (List.mem headers id ~equal:Int.equal) ->
+          invalid ("foreign response header " ^ name)
+        | From_body _ when not has_json -> invalid "source requires a JSON response"
+        | Constant (`String value) when expression_literal value ->
+          invalid "string literal can be interpreted as a runtime expression"
+        | _ -> ());
+      (match find_destination catalogue relation.operation with
+       | None -> invalid "target operation declaration is missing"
+       | Some destination ->
+         List.iter relation.bindings ~f:(fun binding ->
+           if Option.is_none (find_parameter destination.params binding.target) then
+             invalid ("foreign target parameter " ^ parameter_name binding.target));
+         List.iter destination.params ~f:(fun param ->
+           if
+             param.key.required
+             && not
+                  (List.exists relation.bindings ~f:(fun binding ->
+                     equal_parameter param.key binding.target))
+           then
+             invalid ("missing required binding for " ^ parameter_name param.key)));
+      List.rev !errors)
+  ;;
+
   module Openapi_adapter = struct
     let request_body_spec_of_request : type req. req Request.spec -> Contract.request_body
       =
@@ -1472,18 +1776,23 @@ module Make (B : Backend.S) = struct
       =
       fun r ->
       match r with
+      | Response.With_relation (relation, response) ->
+        let payload = response_payload_spec_of_response response in
+        { payload with
+          links = (relation.name, openapi_relation relation) :: payload.links
+        }
       | Response.With_link (name, link, response) ->
         let payload = response_payload_spec_of_response response in
         { payload with links = (name, link) :: payload.links }
       | Response.With_header (header, response) ->
         let name, required, schema, metadata =
           match header with
-          | Header.Required (name, (module H)) ->
+          | Header.Required (_, name, (module H)) ->
             ( name
             , true
             , contract_schema H.t_jsonschema
             , documentation_of_schema H.t_jsonschema )
-          | Header.Optional (name, (module H)) ->
+          | Header.Optional (_, name, (module H)) ->
             ( name
             , false
             , contract_schema H.t_jsonschema
@@ -1567,12 +1876,12 @@ module Make (B : Backend.S) = struct
       | Request_header (header, rest) ->
         let name, required, schema, metadata =
           match header with
-          | Header.Required (name, (module H)) ->
+          | Header.Required (_, name, (module H)) ->
             ( name
             , true
             , contract_schema H.t_jsonschema
             , documentation_of_schema H.t_jsonschema )
-          | Header.Optional (name, (module H)) ->
+          | Header.Optional (_, name, (module H)) ->
             ( name
             , false
             , contract_schema H.t_jsonschema
@@ -1625,12 +1934,22 @@ module Make (B : Backend.S) = struct
     ;;
   end
 
+  type typed_route =
+    { operation : Operation.t option
+    ; operation_id_conflict : bool
+    ; params : route_parameter list
+    ; cases : Response.declared_case list
+    ; check_automatic_responses :
+        Decode_error_response.t -> string -> Contract.Compile_error.t list
+    }
+
   type route =
     { meth : Method.t
     ; path : string
     ; metadata : Operation_metadata.t option
     ; security : Security.requirement list
-    ; handler : Decode_error_response.t -> B.req -> B.resp B.io
+    ; typed : typed_route option
+    ; handler : Decode_error_response.t -> destination list -> B.req -> B.resp B.io
     ; contract : Decode_error_response.t -> Contract.route
     }
 
@@ -1651,7 +1970,8 @@ module Make (B : Backend.S) = struct
       ; path
       ; metadata = None
       ; security = []
-      ; handler = (fun _decode_error -> handler)
+      ; typed = None
+      ; handler = (fun _decode_error _catalogue -> handler)
       ; contract =
           (fun _decode_error ->
             { Contract.meth = meth_to_string meth; path; endpoint = None })
@@ -1736,48 +2056,43 @@ module Make (B : Backend.S) = struct
       }
   ;;
 
-  let build_app ~decode_error ~interceptors (groups : Group.resolved list) : B.app_builder
-    =
-    let compile_route
-          ~(prefix : string)
-          ~(decode_error : Decode_error_response.t)
-          ~(group_metadata : Operation_metadata.t)
-          (r : route)
-      : B.app_builder
-      =
-      let full_path = Contract.full_path ~prefix r.path in
-      let metadata = route_metadata ~group:group_metadata r.metadata in
-      let route_info : Route_info.t =
-        { operation_id = metadata.operation_id
-        ; method_ = meth_to_string r.meth |> String.uppercase
-        ; path_template = path_to_template full_path
-        ; tags = metadata.tags
-        ; security = r.security
-        }
-      in
-      let handler = r.handler decode_error in
-      B.route r.meth full_path (fun request ->
-        apply_interceptors interceptors ~route_info ~request ~next:(fun () ->
-          handler request))
-    in
-    let routes =
-      List.concat_map groups ~f:(fun group ->
-        let prefix = Contract.prefix_to_string group.prefix in
-        let decode_error = Option.value group.decode_error ~default:decode_error in
-        List.map group.routes ~f:(fun route ->
-          prefix, decode_error, group.metadata, route))
-      |> List.stable_sort
-           ~compare:(fun (left_prefix, _, _, left) (right_prefix, _, _, right) ->
-             let full_path prefix route = Contract.full_path ~prefix route.path in
-             compare_path_specificity
-               (full_path left_prefix left)
-               (full_path right_prefix right))
-    in
+  let ordered_routes ~decode_error (groups : Group.resolved list) =
+    List.concat_map groups ~f:(fun group ->
+      let prefix = Contract.prefix_to_string group.prefix in
+      let decode_error = Option.value group.decode_error ~default:decode_error in
+      List.map group.routes ~f:(fun route ->
+        Contract.full_path ~prefix route.path, decode_error, group.metadata, route))
+    |> List.stable_sort ~compare:(fun (left, _, _, _) (right, _, _, _) ->
+      compare_path_specificity left right)
+  ;;
+
+  let catalogue routes =
+    List.filter_map routes ~f:(fun (path, _, _, route) ->
+      Option.map route.typed ~f:(fun typed ->
+        { operation = typed.operation; meth = route.meth; path; params = typed.params }))
+  ;;
+
+  let build_app ~interceptors ~catalogue routes : B.app_builder =
     List.fold
       routes
       ~init:B.empty
-      ~f:(fun app (prefix, decode_error, group_metadata, route) ->
-        B.combine app (compile_route ~prefix ~decode_error ~group_metadata route))
+      ~f:(fun app (path, decode_error, group_metadata, route) ->
+        let metadata = route_metadata ~group:group_metadata route.metadata in
+        let route_info : Route_info.t =
+          { operation_id = metadata.operation_id
+          ; method_ = meth_to_string route.meth |> String.uppercase
+          ; path_template = path_to_template path
+          ; tags = metadata.tags
+          ; security = route.security
+          }
+        in
+        let handler = route.handler decode_error catalogue in
+        let registered =
+          B.route route.meth path (fun request ->
+            apply_interceptors interceptors ~route_info ~request ~next:(fun () ->
+              handler request))
+        in
+        B.combine app registered)
   ;;
 
   module Compiled = struct
@@ -1824,6 +2139,10 @@ module Make (B : Backend.S) = struct
           ; captures : string list
           }
       | Duplicate_operation_id of string
+      | Conflicting_operation_id of
+          { meth : string
+          ; path : string
+          }
       | Invalid_response_link of
           { meth : string
           ; path : string
@@ -1940,8 +2259,36 @@ module Make (B : Backend.S) = struct
         ; routes = List.map group.routes ~f:(fun route -> route.contract decode_error)
         })
     in
-    let%map contract = Contract.compile contract_groups in
-    { Compiled.contract; app = build_app ~decode_error ~interceptors groups }
+    let%bind contract = Contract.compile contract_groups in
+    let routes = ordered_routes ~decode_error groups in
+    let catalogue = catalogue routes in
+    let errors =
+      List.concat_map routes ~f:(fun (path, policy, _, route) ->
+        match route.typed with
+        | None -> []
+        | Some typed ->
+          let meth = meth_to_string route.meth in
+          let conflicts =
+            if typed.operation_id_conflict then
+              [ Contract.Compile_error.Conflicting_operation_id { meth; path } ]
+            else
+              []
+          in
+          let relations =
+            List.concat_map typed.cases ~f:(fun (Response.Declared_case case) ->
+              validate_relations
+                ~catalogue
+                ~params:typed.params
+                ~meth
+                ~path
+                ~status:(Status.code case.status)
+                case.response)
+          in
+          conflicts @ relations @ typed.check_automatic_responses policy path)
+    in
+    match errors with
+    | [] -> Ok { Compiled.contract; app = build_app ~interceptors ~catalogue routes }
+    | _ -> Error errors
   ;;
 
   let compile_exn ?decode_error ?interceptors ?max_body_bytes groups =
@@ -1961,6 +2308,7 @@ module Make (B : Backend.S) = struct
         ?summary
         ?tags
         ?deprecated
+        ?operation
         ?operation_id
         ?description
         ?decode_error
@@ -1970,6 +2318,12 @@ module Make (B : Backend.S) = struct
         f
     : route
     =
+    let operation_id_conflict = Option.is_some operation && Option.is_some operation_id in
+    let operation_id =
+      match operation with
+      | None -> operation_id
+      | Some (operation : Operation.t) -> Some operation.operation_id
+    in
     let b =
       mk
         meth
@@ -1991,8 +2345,12 @@ module Make (B : Backend.S) = struct
     let render_decode_error inherited error =
       render_decode_error_response (resolve_decode_error inherited) error
     in
-    let wrapped inherited (req0 : B.req) : B.resp B.io =
-      let%bind context_result = b.context.resolve req0 in
+    let params = route_parameters b.pattern in
+    let cases = response_case_list b.responses in
+    let case_ids = List.map cases ~f:(fun (Response.Declared_case case) -> case.id) in
+    let wrapped inherited catalogue (req0 : B.req) : B.resp B.io =
+      let scope = { request = req0; params; catalogue; cases = case_ids } in
+      let%bind context_result = b.context.resolve scope in
       match context_result with
       | Error rejection -> render_context_rejection rejection
       | Ok context ->
@@ -2024,37 +2382,40 @@ module Make (B : Backend.S) = struct
       in
       { Contract.meth = meth_to_string b.meth; path = path_str; endpoint = Some endpoint }
     in
+    let check_automatic_responses inherited path =
+      let check : type a. int -> a Response.t -> Contract.Compile_error.t list =
+        fun status response ->
+        List.map (response_relations response) ~f:(fun (relation, _) ->
+          Contract.Compile_error.Invalid_response_link
+            { meth = meth_to_string b.meth
+            ; path
+            ; status
+            ; name = relation.name
+            ; reason = "typed relations require an explicit response case"
+            })
+      in
+      let policy = resolve_decode_error inherited in
+      let decode_errors =
+        List.concat_map decode_statuses ~f:(fun status ->
+          let (Decode_error_response.Case selected) = policy.select status in
+          check (Status.code status) selected.response)
+      in
+      decode_errors
+      @ List.concat_map
+          b.context.responses
+          ~f:(fun (Context.Declared_response declared) ->
+            check (Status.code declared.status) declared.response)
+    in
     { meth = b.meth
     ; path = path_str
+    ; typed =
+        Some
+          { operation; operation_id_conflict; params; cases; check_automatic_responses }
     ; metadata = b.metadata
     ; security = b.context.security
     ; handler = wrapped
     ; contract
     }
-  ;;
-
-  type (_, _) argument =
-    | Scalar_argument : string * 'a scalar_codec -> ('a, [ `Scalar ]) argument
-    | Query_argument :
-        string * 'a Query.t * ('a -> string list) option
-        -> ('a, [ `Query ]) argument
-
-  let arg name decoder = Scalar_argument (name, { decoder; to_string = None })
-
-  let arg_with_encoder ~to_string name decoder =
-    Scalar_argument (name, { decoder; to_string = Some to_string })
-  ;;
-
-  let query_arg name codec = Query_argument (name, codec, None)
-
-  let query_arg_with_encoder ~to_values name codec =
-    Query_argument (name, codec, Some to_values)
-  ;;
-
-  let query_argument : type a kind. (a, kind) argument -> string * a query_codec =
-    function
-    | Scalar_argument (name, codec) -> name, Scalar_query codec
-    | Query_argument (name, codec, to_values) -> name, Array_query (codec, to_values)
   ;;
 
   type ('phase, 'handler, 'terminal) uri =
@@ -2192,38 +2553,45 @@ module Make (B : Backend.S) = struct
         Error (Invalid_static_segment segment)
     ;;
 
+    let capture_string name value =
+      (* Uri.path treats a decoded slash on its own as a segment separator. *)
+      if String.is_empty value || is_dot_segment value || String.equal value "/" then
+        Error (Invalid_path_value name)
+      else
+        Ok (encode value)
+    ;;
+
     let capture name codec value =
       match codec.to_string with
       | None -> Error (Missing_encoder name)
-      | Some to_string ->
-        let value = to_string value in
-        if String.is_empty value || is_dot_segment value then
-          Error (Invalid_path_value name)
-        else
-          Ok (encode value)
+      | Some to_string -> capture_string name (to_string value)
     ;;
 
-    let query_values
-      : type a. string -> a query_codec -> a -> (string list, error) Result.t
-      =
-      fun name codec value ->
+    let query_fields name encoding wire =
       let field = encode name ^ "=" in
       let occurrence value = field ^ encode value in
-      match codec with
-      | Scalar_query { to_string = Some to_string; _ } ->
-        Ok [ occurrence (to_string value) ]
-      | Scalar_query { to_string = None; _ } | Array_query (_, None) ->
-        Error (Missing_encoder name)
-      | Array_query (codec, Some to_values) ->
-        let values = to_values value in
-        (match codec.encoding, values with
-         | _, [] -> Error (Invalid_query_collection name)
-         | `Repeated, values -> Ok (List.map values ~f:occurrence)
-         | `Csv, values ->
-           if List.exists values ~f:(fun value -> String.mem value ',') then
-             Error (Invalid_query_collection name)
-           else
-             Ok [ field ^ (List.map values ~f:encode |> String.concat ~sep:",") ])
+      match encoding, wire with
+      | _, Absent -> Ok []
+      | None, Scalar value -> Ok [ occurrence value ]
+      | Some `Repeated, Collection (_ :: _ as values) ->
+        Ok (List.map values ~f:occurrence)
+      | Some `Csv, Collection (_ :: _ as values)
+        when not (List.exists values ~f:(fun value -> String.mem value ',')) ->
+        Ok [ field ^ (List.map values ~f:encode |> String.concat ~sep:",") ]
+      | _ -> Error (Invalid_query_collection name)
+    ;;
+
+    let query_values name codec value =
+      match encode_query codec with
+      | None -> Error (Missing_encoder name)
+      | Some encode -> query_fields name (query_encoding codec) (encode value)
+    ;;
+
+    let render_target segments query =
+      let path = "/" ^ String.concat ~sep:"/" segments in
+      match query with
+      | [] -> path
+      | _ -> path ^ "?" ^ String.concat ~sep:"&" query
     ;;
 
     let of_uri ?(prefix = []) (type h) (uri : (_, h, target) uri) : h =
@@ -2245,10 +2613,7 @@ module Make (B : Backend.S) = struct
         match path with
         | End ->
           let%map segments, query = target in
-          let path = "/" ^ String.concat ~sep:"/" (List.rev segments) in
-          (match query with
-           | [] -> path
-           | _ -> path ^ "?" ^ String.concat ~sep:"&" (List.rev query))
+          render_target (List.rev segments) (List.rev query)
         | Static (segment, rest) ->
           render rest (add_segment target (fun () -> static_segment segment))
         | Param (name, codec, rest) ->
@@ -2274,12 +2639,404 @@ module Make (B : Backend.S) = struct
     ;;
   end
 
+  module Relation = struct
+    module Param = struct
+      type 'a t = 'a relation_parameter
+      type packed_value = Value : 'a t * 'a -> packed_value
+
+      let path (type a) (Scalar_argument (name, codec) : (a, [ `Scalar ]) argument) : a t =
+        { key = path_key name codec
+        ; encode =
+            (fun value ->
+              Option.map (encode_scalar codec) ~f:(fun encode -> encode value))
+        }
+      ;;
+
+      let query argument =
+        let name, codec = query_argument argument in
+        { key = query_key name ~required:true codec
+        ; encode =
+            (fun value -> Option.map (encode_query codec) ~f:(fun encode -> encode value))
+        }
+      ;;
+
+      let optional_query argument =
+        let name, codec = query_argument argument in
+        { key = query_key name ~required:false codec
+        ; encode =
+            (function
+              | None -> Some Absent
+              | Some value ->
+                Option.map (encode_query codec) ~f:(fun encode -> encode value))
+        }
+      ;;
+
+      let value param value = Value (param, value)
+      let value_key (Value (param, _)) = param.key
+    end
+
+    module Source = struct
+      type ('response, 'value) t =
+        | Request : 'value Param.t -> ('response, 'value) t
+        | Body : ('response, 'value) Json_field.t -> ('response, 'value) t
+        | Header : 'value Header.t -> ('response, 'value) t
+        | Literal :
+            (module Response_payload.S with type t = 'value) * 'value
+            -> ('response, 'value) t
+        | Some_value : ('response, 'value) t -> ('response, 'value option) t
+        | Require : ('response, 'value option) t -> ('response, 'value) t
+
+      let request param = Request param
+      let response_body field = Body field
+      let response_header header = Header header
+      let literal codec value = Literal (codec, value)
+      let some source = Some_value source
+      let require source = Require source
+
+      let rec describe : type r a. (r, a) t -> source * bool = function
+        | Request param -> From_request param.key, false
+        | Body path -> From_body path, false
+        | Header header -> From_header (Header.id header, Header.name header), false
+        | Literal ((module P), value) -> Constant (P.to_yojson value), false
+        | Some_value source -> describe source
+        | Require source -> fst (describe source), true
+      ;;
+    end
+
+    type nonrec 'p binding = binding
+    type 'p t = 'p relation
+    type scope = relation_scope
+
+    type error =
+      | Foreign_case
+      | Missing_response
+      | Invalid_source of string
+      | Invalid_parameter of
+          { name : string
+          ; reason : string
+          }
+      | Missing_encoder of string
+      | Invalid_values of string
+      | Invalid_href of Href.error
+      | Shadowed of string
+      | Response_mismatch of
+          { expected : string
+          ; actual : string
+          }
+
+    type resolved =
+      { href : string
+      ; method_ : Method.t
+      }
+
+    let parameter (type p a) ~(target : a Param.t) (source : (p, a) Source.t) : p binding =
+      let source, require_source = Source.describe source in
+      { target = target.key; source; require_source }
+    ;;
+
+    let v ~name ~target (bindings : 'p binding list) : 'p t =
+      { id = fresh_declaration_id ()
+      ; name
+      ; operation = target
+      ; bindings
+      ; lifted_headers = []
+      }
+    ;;
+
+    let under_header (type h p) (header : h Header.t) (relation : p t) : (h * p) t =
+      { relation with
+        id = fresh_declaration_id ()
+      ; lifted_headers = Header.id header :: relation.lifted_headers
+      }
+    ;;
+
+    let context =
+      { Context.resolve = (fun scope -> Io.return (Ok scope))
+      ; responses = []
+      ; security = []
+      }
+    ;;
+
+    let rec attached : type a. int -> a Response.t -> bool =
+      fun id -> function
+      | Response.With_relation (relation, rest) -> relation.id = id || attached id rest
+      | Response.With_link (_, _, rest) -> attached id rest
+      | Response.With_header _ | Response.Payload _ -> false
+    ;;
+
+    let destination (scope : scope) (case : (_, _) Response.case) (relation : _ t) =
+      if
+        not
+          (List.mem scope.cases case.data.id ~equal:Int.equal
+           && attached relation.id case.data.response)
+      then
+        Error Foreign_case
+      else
+        Result.of_option
+          (find_destination scope.catalogue relation.operation)
+          ~error:(Invalid_source "target operation is unavailable")
+    ;;
+
+    let json_scalar : Yojson.Safe.t -> (string, error) Result.t = function
+      | `String value -> Ok value
+      | (`Int _ | `Float _ | `Intlit _ | `Bool _) as value ->
+        Ok (Yojson.Safe.to_string value)
+      | `Null -> Error (Invalid_source "JSON null cannot supply a URL parameter")
+      | `List _ | `Assoc _ -> Error (Invalid_source "expected a JSON scalar")
+    ;;
+
+    let json_wire = function
+      | None -> Ok Absent
+      | Some (`List values) ->
+        List.map values ~f:json_scalar
+        |> Result.all
+        |> Result.map ~f:(fun v -> Collection v)
+      | Some json -> Result.map (json_scalar json) ~f:(fun v -> Scalar v)
+    ;;
+
+    let rec json_at tokens json =
+      match tokens, json with
+      | [], _ -> Some json
+      | name :: rest, `Assoc fields ->
+        Option.bind (List.Assoc.find fields name ~equal:String.equal) ~f:(json_at rest)
+      | _ -> None
+    ;;
+
+    let rec body_json : type a. a Response.t -> a -> Yojson.Safe.t option =
+      fun spec value ->
+      match spec with
+      | Response.With_relation (_, rest) -> body_json rest value
+      | Response.With_link (_, _, rest) -> body_json rest value
+      | Response.With_header (_, rest) -> body_json rest (snd value)
+      | Response.Payload { payload = Json (module P); _ } -> Some (P.to_yojson value)
+      | Response.Payload _ -> None
+    ;;
+
+    let rec response_header : type a. int -> a Response.t -> a -> wire_value =
+      fun id spec value ->
+      match spec with
+      | Response.With_relation (_, rest) -> response_header id rest value
+      | Response.With_link (_, _, rest) -> response_header id rest value
+      | Response.With_header (header, rest) ->
+        if Header.id header = id then (
+          match
+            encode_response_header header (fst value)
+          with
+          | None -> Absent
+          | Some (_, value) -> Scalar value)
+        else
+          response_header id rest (snd value)
+      | Response.Payload _ -> Absent
+    ;;
+
+    let lookup_source (scope : scope) spec response =
+      let json = lazy (Option.bind response ~f:(body_json spec)) in
+      function
+      | From_request key ->
+        (match find_parameter scope.params key with
+         | None -> Error (Invalid_source ("foreign parameter " ^ parameter_name key))
+         | Some param ->
+           Result.map_error (param.read scope.request) ~f:(fun e -> Invalid_source e))
+      | From_body tokens ->
+        (match response with
+         | None -> Error Missing_response
+         | Some _ -> json_wire (Option.bind (Lazy.force json) ~f:(json_at tokens)))
+      | From_header (id, _) ->
+        (match response with
+         | None -> Error Missing_response
+         | Some value ->
+           (try Ok (response_header id spec value) with
+            | Runtime_error (Invalid_response_header { name; reason }) ->
+              Error (Invalid_source (name ^ ": " ^ reason))))
+      | Constant json -> json_wire (Some json)
+    ;;
+
+    let split_path path =
+      List.filter (String.split path ~on:'/') ~f:(Fn.non String.is_empty)
+    ;;
+
+    let decode_segment value =
+      let digit = function
+        | '0' .. '9' as c -> Char.to_int c - Char.to_int '0'
+        | 'a' .. 'f' as c -> 10 + Char.to_int c - Char.to_int 'a'
+        | 'A' .. 'F' as c -> 10 + Char.to_int c - Char.to_int 'A'
+        | _ -> -1
+      in
+      let len = String.length value in
+      let buffer = Buffer.create len in
+      let rec copy i =
+        if i < len then (
+          let c = value.[i] in
+          let hi, lo =
+            if Char.equal c '%' && i + 2 < len then
+              digit value.[i + 1], digit value.[i + 2]
+            else
+              -1, -1
+          in
+          if hi >= 0 && lo >= 0 then (
+            Buffer.add_char buffer (Char.of_int_exn ((16 * hi) + lo));
+            copy (i + 3))
+          else (
+            Buffer.add_char buffer c;
+            copy (i + 1)))
+      in
+      copy 0;
+      Buffer.contents buffer
+    ;;
+
+    let matches_path path template =
+      List.equal
+        (fun pattern actual ->
+           String.is_prefix pattern ~prefix:":"
+           || String.equal (decode_segment pattern) actual)
+        (split_path template)
+        path
+    ;;
+
+    let render (scope : scope) (destination : destination) (relation : _ t) lookup =
+      let open Result.Let_syntax in
+      let prepare param =
+        let binding =
+          List.find relation.bindings ~f:(fun binding ->
+            equal_parameter binding.target param.key)
+        in
+        let%bind wire =
+          match binding with
+          | None -> Ok Absent
+          | Some binding ->
+            let%bind wire = lookup binding in
+            (match wire with
+             | Absent when binding.require_source ->
+               Error (Invalid_source ("missing source for " ^ parameter_name param.key))
+             | _ -> Ok wire)
+        in
+        let%map () =
+          Result.map_error (param.prepare wire) ~f:(fun reason ->
+            Invalid_parameter { name = parameter_name param.key; reason })
+        in
+        param, wire
+      in
+      let%bind values = List.map destination.params ~f:prepare |> Result.all in
+      let segment pattern =
+        (match String.chop_prefix pattern ~prefix:":" with
+         | None ->
+           let decoded = decode_segment pattern in
+           if
+             String.mem decoded '/'
+             || String.is_prefix decoded ~prefix:":"
+             || String.is_prefix decoded ~prefix:"*"
+           then
+             Error (Href.Invalid_static_segment pattern)
+           else
+             Href.static_segment pattern
+         | Some name ->
+           (match
+              List.find values ~f:(fun (param, _) ->
+                Poly.equal param.key.location `Path && String.equal name param.key.name)
+            with
+            | Some (_, Scalar value) -> Href.capture_string name value
+            | _ -> Error (Href.Invalid_path_value name)))
+        |> Result.map_error ~f:(fun error -> Invalid_href error)
+      in
+      let%bind segments =
+        List.map (split_path destination.path) ~f:segment |> Result.all
+      in
+      let%bind query =
+        List.filter_map values ~f:(fun (param, wire) ->
+          match param.key.location with
+          | `Path -> None
+          | `Query ->
+            Some
+              (Href.query_fields param.key.name param.encoding wire
+               |> Result.map_error ~f:(fun error -> Invalid_href error)))
+        |> Result.all
+      in
+      let path = List.map segments ~f:decode_segment in
+      let matched =
+        List.find scope.catalogue ~f:(fun candidate ->
+          String.Caseless.equal
+            (meth_to_string candidate.meth)
+            (meth_to_string destination.meth)
+          && matches_path path candidate.path)
+      in
+      match matched with
+      | Some candidate when phys_equal candidate destination ->
+        Ok
+          { href = Href.render_target segments (List.concat query)
+          ; method_ = destination.meth
+          }
+      | _ -> Error (Shadowed (Href.render_target segments []))
+    ;;
+
+    let resolve scope ~(case : (_, 'p) Response.case) ?response (relation : 'p t) =
+      let open Result.Let_syntax in
+      let%bind destination = destination scope case relation in
+      let lookup = lookup_source scope case.data.response response in
+      render scope destination relation (fun binding -> lookup binding.source)
+    ;;
+
+    let href scope ~case ?response relation =
+      Result.map (resolve scope ~case ?response relation) ~f:(fun result -> result.href)
+    ;;
+
+    let build_response
+          scope
+          ~(case : (_, 'p) Response.case)
+          (relation : 'p t)
+          ~values
+          ~make
+      =
+      let open Result.Let_syntax in
+      let%bind destination = destination scope case relation in
+      let future =
+        List.filter relation.bindings ~f:(fun binding ->
+          match binding.source with
+          | From_body _ | From_header _ -> true
+          | From_request _ | Constant _ -> false)
+      in
+      let%bind () =
+        match
+          List.find values ~f:(fun value ->
+            not
+              (List.exists future ~f:(fun binding ->
+                 equal_parameter binding.target (Param.value_key value))))
+        with
+        | None -> Ok ()
+        | Some value -> Error (Invalid_values (parameter_name (Param.value_key value)))
+      in
+      let lookup = lookup_source scope case.data.response None in
+      let%bind expected =
+        render scope destination relation (fun binding ->
+          match binding.source with
+          | From_request _ | Constant _ -> lookup binding.source
+          | From_body _ | From_header _ ->
+            let name = parameter_name binding.target in
+            (match
+               List.filter values ~f:(fun value ->
+                 equal_parameter binding.target (Param.value_key value))
+             with
+             | [ Value (param, value) ] ->
+               (match param.encode value with
+                | Some wire -> Ok wire
+                | None -> Error (Missing_encoder name))
+             | _ -> Error (Invalid_values name)))
+      in
+      let response = make expected.href in
+      let%bind actual = href scope ~case ~response relation in
+      if String.equal expected.href actual then
+        Ok response
+      else
+        Error (Response_mismatch { expected = expected.href; actual })
+    ;;
+  end
+
   type ('handler, 'terminal) documented =
     { meth : Method.t
     ; path : ('handler, 'terminal) path
     ; summary : string option
     ; tags : string list option
     ; deprecated : bool option
+    ; operation : Operation.t option
     ; operation_id : string option
     ; description : string option
     ; decode_error : Decode_error_response.t option
@@ -2290,6 +3047,7 @@ module Make (B : Backend.S) = struct
         ?summary
         ?tags
         ?deprecated
+        ?operation
         ?operation_id
         ?description
         ?decode_error
@@ -2301,6 +3059,7 @@ module Make (B : Backend.S) = struct
     ; summary
     ; tags
     ; deprecated
+    ; operation
     ; operation_id
     ; description
     ; decode_error
@@ -2335,6 +3094,7 @@ module Make (B : Backend.S) = struct
           ?summary:documented.summary
           ?tags:documented.tags
           ?deprecated:documented.deprecated
+          ?operation:documented.operation
           ?operation_id:documented.operation_id
           ?description:documented.description
           ?decode_error:documented.decode_error

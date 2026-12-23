@@ -23,13 +23,12 @@ include
 
 (** Builds a Dream handler from compiled typed-endpoint routes.
 
-    Routes sharing a path are grouped so Dream performs path matching once;
-    Escaped literal braces and percent signs are decoded once. Decoding never
-    introduces captures, wildcards, or extra path segments; literals requiring
-    those characters still follow Dream's native route grammar.
-    Dispatch then selects the declared HTTP method. A matched path with no
-    matching method returns [405] with an [Allow] header. Requests unmatched by
-    this router continue according to Dream router semantics.
+    The adapter matches routes for the requested method in declaration order.
+    Static segments are decoded once and compared as literals, including
+    escaped slashes, colons, and stars. Dream binds the selected route's
+    parameters for [Dream.param].
+    A matched path with no matching method returns [405] with an [Allow]
+    header listing every method matching the path. Unmatched paths return [404].
 
     Handler request bodies are read directly from Dream's body stream and are
     therefore single-use. Reading stops once an endpoint's configured byte

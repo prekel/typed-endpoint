@@ -377,8 +377,11 @@ module Backend : sig
         its value or media type. *)
     val respond_json : ?status:Status.t -> ?pretty:bool -> Yojson.Safe.t -> resp io
 
-    (** Combines routers while preserving declaration order. Runtime assembly
-        places static paths before otherwise overlapping capture paths. *)
+    (** Combines routers while preserving declaration order. For typed
+        routes, dispatch selects the first matching path among routes of the
+        requested method. Runtime assembly places static paths before otherwise
+        overlapping captures. Split the request path into segments before
+        percent-decoding each segment once. *)
     val combine : app_builder -> app_builder -> app_builder
 
     (** The identity router containing no routes. *)
@@ -520,6 +523,41 @@ module Query : sig
     -> ?description:string
     -> (module Parameter.S with type t = 'a)
     -> 'a list t
+end
+
+(** A reusable reference to a documented operation in a compiled application. *)
+module Operation : sig
+  (** An operation reference has its own identity. Two references created with
+      the same OpenAPI ID are distinct. *)
+  type t
+
+  (** Use the same reference in [documented ~operation] and in relations that
+      target that operation. The supplied ID must be unique within the compiled
+      application and is published as its OpenAPI [operationId]. *)
+  val v : operation_id:string -> unit -> t
+end
+
+(** A typed path through a JSON record encoded with Yojson. *)
+module Json_field : sig
+  (** A selector from the OCaml type of the JSON body to the OCaml type of a
+      selected value. The [jsonschema { fields = true }] deriver generates
+      selectors that use the same wire keys as Yojson. *)
+  type ('record, 'field) t
+
+  (** Selects the whole JSON value. *)
+  val root : ('a, 'a) t
+
+  (** [compose outer inner] selects [inner] within the value selected by
+      [outer]. A missing step in the encoded JSON yields an absent value. *)
+  val compose : ('a, 'b) t -> ('b, 'c) t -> ('a, 'c) t
+
+  (** Constructors used by [jsonschema { fields = true }]. *)
+  module Deriver : sig
+    (** [field key get] uses [get] as evidence of the OCaml field type. At
+        runtime the selector reads [key] from the encoded JSON. Supply the
+        unescaped key emitted by the codec. The getter is never evaluated. *)
+    val field : string -> ('record -> 'field) -> ('record, 'field) t
+  end
 end
 
 (** Bidirectional codecs and declarations for scalar HTTP headers. Header names
@@ -766,6 +804,10 @@ module Make (B : Backend.S) : sig
       -> string Request_body.t t
   end
 
+  (** A relation indexed by the complete response value, including any
+      header pairs. Construct it with {!Relation.v}. *)
+  type 'response relation
+
   (** Response-body declarations and typed response cases. *)
   module Response : sig
     (** Runtime response encoding paired with its OpenAPI content contract. *)
@@ -802,6 +844,12 @@ module Make (B : Backend.S) : sig
         within this status and contain only letters, digits, dots, underscores,
         or hyphens. This declaration affects the OpenAPI document. *)
     val with_link : name:string -> Openapi.Link.t -> 'a t -> 'a t
+
+    (** Attaches a relation to an explicit response case and publishes its
+        OpenAPI Link. Add the relation after declaring all response headers,
+        lifting it over those same declarations with [Relation.under_header].
+        The handler chooses where to place the resulting URL in its response. *)
+    val with_relation : 'a relation -> 'a t -> 'a t
 
     (** Adds one required or optional typed header. The resulting response
             value is [(header, body)]; multiple calls nest pairs from the
@@ -1137,17 +1185,208 @@ module Make (B : Backend.S) : sig
 
         Encoders supply decoded strings and this function percent-encodes them.
         An optional [None] is omitted. Captures cannot be empty or dot segments.
+        A segment consisting solely of a slash is rejected, including a static
+        [%2F], because URI normalization can turn it into a path separator.
         Present query collections must contain at least one element and CSV
         elements cannot contain commas. Static segments may contain existing
         percent escapes. *)
     val of_uri : ?prefix:string list -> ([< `Path | `Query ], 'args, target) uri -> 'args
   end
 
-  (** Closes URI construction and records endpoint metadata. *)
+  (** Builds origin-relative URLs and OpenAPI Links from shared typed bindings.
+      Attach a relation with {!Response.with_relation} and obtain a request
+      scope with {!Relation.context} to resolve it in a handler. *)
+  module Relation : sig
+    (** Typed references to path and query declarations. *)
+    module Param : sig
+      (** The parameter's declaration identity, location, and requiredness.
+          ['a] is the OCaml value type at that location. *)
+      type 'a t
+
+      (** An existential pair of a target parameter and a value of its type.
+          Used to supply heterogeneous values to [Relation.build_response]. *)
+      type packed_value
+
+      (** Refers to a path capture declared with [/:]. Pass the same argument
+          value that appears in the URI declaration. *)
+      val path : ('a, [ `Scalar ]) argument -> 'a t
+
+      (** Refers to a required query parameter declared with [/!]. *)
+      val query : ('a, 'kind) argument -> 'a t
+
+      (** Refers to an optional query parameter declared with [/?]. [None]
+          represents omission of the query parameter. *)
+      val optional_query : ('a, 'kind) argument -> 'a option t
+
+      (** Supplies a known value of a response-sourced target parameter for
+          [Relation.build_response]. Use the parameter reference from the
+          binding. *)
+      val value : 'a t -> 'a -> packed_value
+    end
+
+    (** Origins of parameter values shared by the URL and OpenAPI Link. *)
+    module Source : sig
+      (** A source indexed by the response value it can read and the OCaml type
+          of the value it supplies. *)
+      type ('response, 'value) t
+
+      (** Reads the given path or query declaration from the current request.
+          A query collection is split according to the source declaration
+          before rendering it in the target query format. *)
+      val request : 'value Param.t -> ('response, 'value) t
+
+      (** Selects a value from the JSON produced by the response codec and
+          publishes its JSON Pointer in OpenAPI. An omitted field is absent.
+          A present value must be a non-null scalar or an array of non-null
+          scalars compatible with the target parameter. *)
+      val response_body : ('response, 'value) Json_field.t -> ('response, 'value) t
+
+      (** Reads the encoded value of the same header declaration used in the
+          response case. An optional header with value [None] is absent. *)
+      val response_header : 'value Header.t -> ('response, 'value) t
+
+      (** Uses the codec's JSON encoding as a constant. Compilation rejects
+          top-level string constants that could be interpreted as OpenAPI
+          runtime expressions. *)
+      val literal
+        :  (module Response_payload.S with type t = 'value)
+        -> 'value
+        -> ('response, 'value) t
+
+      (** Adapts a source to an optional target while preserving its wire
+          value, absence, and OpenAPI expression. *)
+      val some : ('response, 'value) t -> ('response, 'value option) t
+
+      (** Adapts an optional source to a required target. Resolving the
+          relation fails when the source is absent. *)
+      val require : ('response, 'value option) t -> ('response, 'value) t
+    end
+
+    (** A typed assignment from a source to one target parameter. *)
+    type 'p binding
+
+    (** A named transition with bindings for the target operation. ['p] is
+        the value accepted by the source response case. *)
+    type 'p t = 'p relation
+
+    (** The current request and the route catalogue of its compiled application. *)
+    type scope
+
+    (** Failures from resolving a relation or constructing a response. *)
+    type error =
+      | Foreign_case
+      (** The response case is outside this request's declarations or the
+          relation is attached to a different case. *)
+      | Missing_response
+      (** A binding reads the response body or headers and no response value
+          was supplied. *)
+      | Invalid_source of string
+      (** The source could not supply a wire value. The string describes the
+          problem, such as an unsupported JSON value. *)
+      | Invalid_parameter of
+          { name : string
+          ; reason : string
+          }
+      (** The target parameter is missing a required value or rejected its
+          representation. [name] is qualified with [path.] or [query.]. *)
+      | Missing_encoder of string
+      (** [build_response] needs an encoder for a supplied target value. *)
+      | Invalid_values of string
+      (** [build_response] received a missing, duplicate, or unexpected
+          assignment for the named target parameter. *)
+      | Invalid_href of Href.error
+      (** The path or query value has no supported URL representation. *)
+      | Shadowed of string
+      (** Another typed route of the target method takes precedence for
+          this URL path. *)
+      | Response_mismatch of
+          { expected : string
+          ; actual : string
+          }
+      (** [build_response] constructed [expected] from the supplied values.
+          Resolving the encoded response instead produced [actual]. *)
+
+    (** A resolved origin-relative HTTP request target and its method. *)
+    type resolved =
+      { href : string
+      ; method_ : Method.t
+      }
+
+    (** Supplies a target operation parameter from a source of the same OCaml type. *)
+    val parameter : target:'a Param.t -> ('p, 'a) Source.t -> 'p binding
+
+    (** [v ~name ~target bindings] declares a link to a registered operation.
+        [name] follows {!Response.with_link}'s naming rules. Compilation checks
+        that bindings refer to the original parameter declarations and supply
+        exactly one value source for every required path or query parameter.
+        Unbound optional parameters are omitted. *)
+    val v : name:string -> target:Operation.t -> 'p binding list -> 'p t
+
+    (** Lifts a relation over a response header, giving it the payload type
+        produced by {!Response.with_header}. Lift over every declared header
+        in the same order and use the same header declarations. Attach the
+        final relation after adding those headers to the response. *)
+    val under_header : 'h Header.t -> 'p t -> ('h * 'p) t
+
+    (** Supplies a request's relation scope to a handler. Compose with other
+        executable context dependencies using {!Context.both}. *)
+    val context : scope Context.t
+
+    (** Resolves the relation attached to [case] using this application's
+        group prefixes and route order. When a binding reads the response,
+        pass the complete [response] value as it would be passed to {!respond}.
+        Absent optional query values are omitted. The target decoders check
+        the supplied path and query values before rendering.
+
+        Static segments that decode to a slash or start with a capture or
+        wildcard marker are unsupported. Route selection checks cover typed
+        routes. The caller supplies any request body, headers, and credentials
+        needed to invoke the destination. *)
+    val resolve
+      :  scope
+      -> case:('s, 'p) Response.case
+      -> ?response:'p
+      -> 'p t
+      -> (resolved, error) Result.t
+
+    (** Returns the URL component of {!resolve}. The same response and
+        routing requirements apply. *)
+    val href
+      :  scope
+      -> case:('s, 'p) Response.case
+      -> ?response:'p
+      -> 'p t
+      -> (string, error) Result.t
+
+    (** Constructs a response that needs its own link before it can be encoded.
+        Supply one {!Param.value} in [values] per response-sourced binding,
+        including [None] for an omitted optional query. Request and literal
+        bindings are resolved directly. Present supplied values need target
+        encoders from {!arg_with_encoder} or {!query_arg_with_encoder}.
+
+        After a URL is successfully constructed, [make] is called once with
+        that URL and returns the complete response value. The encoded response
+        must resolve to the same URL. The handler places the URL in its body or
+        headers and passes the resulting value to {!respond}. Use deterministic
+        response codecs so that verification and sending see the same values. *)
+    val build_response
+      :  scope
+      -> case:('s, 'p) Response.case
+      -> 'p t
+      -> values:Param.packed_value list
+      -> make:(string -> 'p)
+      -> ('p, error) Result.t
+  end
+
+  (** Closes URI construction and records endpoint metadata. [operation]
+      registers an {!Operation.t} for use by relations and supplies the
+      OpenAPI [operationId]. Set either [operation] or [operation_id] for an
+      endpoint that declares an ID. *)
   val documented
     :  ?summary:string
     -> ?tags:string list
     -> ?deprecated:bool
+    -> ?operation:Operation.t
     -> ?operation_id:string
     -> ?description:string
     -> ?decode_error:Decode_error_response.t
@@ -1217,6 +1456,10 @@ module Make (B : Backend.S) : sig
           } (** The rendered capture names differ from the typed parameters. *)
       | Duplicate_operation_id of string
       (** An explicit OpenAPI operation ID is shared by multiple endpoints. *)
+      | Conflicting_operation_id of
+          { meth : string
+          ; path : string
+          } (** The endpoint declares both [operation] and [operation_id]. *)
       | Invalid_response_link of
           { meth : string
           ; path : string

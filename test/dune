@@ -48,7 +48,10 @@
   compile_fail/wrong_collection_phase.ml
   compile_fail/wrong_collection_handler.ml
   compile_fail/wrong_collection_path.ml
-  compile_fail/wrong_schema_mapper.ml)
+  compile_fail/wrong_schema_mapper.ml
+  compile_fail/wrong_relation_value.ml
+  compile_fail/wrong_relation_body.ml
+  compile_fail/wrong_relation_snapshot.ml)
  (action
   (run
    %{test}
@@ -62,7 +65,10 @@
    %{dep:compile_fail/wrong_collection_phase.ml}
    %{dep:compile_fail/wrong_collection_handler.ml}
    %{dep:compile_fail/wrong_collection_path.ml}
-   %{dep:compile_fail/wrong_schema_mapper.ml})))
+   %{dep:compile_fail/wrong_schema_mapper.ml}
+   %{dep:compile_fail/wrong_relation_value.ml}
+   %{dep:compile_fail/wrong_relation_body.ml}
+   %{dep:compile_fail/wrong_relation_snapshot.ml})))
 
 (executable
  (name schema_ppx)

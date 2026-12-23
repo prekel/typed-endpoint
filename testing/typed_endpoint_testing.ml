@@ -451,7 +451,85 @@ module Backend_conformance = struct
         "unexpected Content-Type"
     ;;
 
+    let check_relation () =
+      let id = arg "id" (Typed_endpoint.Parameter.string ()) in
+      let param = Relation.Param.path id in
+      let destination = Typed_endpoint.Operation.v ~operation_id:"related" () in
+      let relation =
+        Relation.v
+          ~name:"next"
+          ~target:destination
+          [ Relation.parameter ~target:param (Relation.Source.request param) ]
+      in
+      let source =
+        get / "source" /: id
+        |> documented
+        |> accepts Request.empty
+        |> returns (case `OK (Response.text () |> Response.with_relation relation))
+        ==> fun _ ok scope () ->
+        match Relation.resolve scope ~case:ok relation with
+        | Ok { href; method_ = `GET } -> respond ok href
+        | Error (Relation.Shadowed _) -> respond ok "shadowed"
+        | _ -> failwith "Could not resolve a conformance link"
+      in
+      let target =
+        get / "target" /: id
+        |> documented ~operation:destination
+        |> accepts Request.empty
+        |> returns (case `OK (Response.text ()))
+        ==> fun id ok _ () -> respond ok id
+      in
+      let fixed uri value =
+        endpoint uri Request.empty (Response.text ()) (fun ok _ () -> respond ok value)
+      in
+      let app =
+        compile_exn
+          [ Group.make_with_context
+              ~prefix:[ "relations" ]
+              ~context:Relation.context
+              [ source
+              ; target
+              ; fixed (get / "target" / "%6Eew") "static"
+              ; fixed (get / "target" / "x%2Fy") "encoded slash"
+              ; fixed (post / "target" / "other") "other method"
+              ]
+          ]
+        |> Compiled.app
+      in
+      let check_get target expected =
+        let%bind response = H.call app `GET target in
+        check_response
+          response
+          ~status:200
+          ~content_type:(Some "text/plain; charset=utf-8");
+        let%map actual = body response in
+        check (String.equal expected actual) ("relation at " ^ target)
+      in
+      let%bind () = check_get "/relations/source/new" "shadowed" in
+      let%bind () = check_get "/relations/target/new" "static" in
+      let%bind () = check_get "/relations/source/other" "/relations/target/other" in
+      let%bind () = check_get "/relations/target/other" "other" in
+      let%bind wrong_method = H.call app `PUT "/relations/target/other" in
+      check (Int.equal (H.status wrong_method) 405) "405 for overlapping paths";
+      check
+        (Option.equal String.equal (H.header wrong_method "allow") (Some "GET, POST"))
+        "405 Allow for overlapping paths";
+      let%bind () = check_get "/relations/source/%252F" "/relations/target/%252F" in
+      let%bind () = check_get "/relations/target/%252F" "%2F" in
+      let%bind () = check_get "/relations/source/x%2Fy" "shadowed" in
+      let%bind () = check_get "/relations/target/x%2Fy" "encoded slash" in
+      let%bind () = check_get "/relations/source/x%252Fy" "/relations/target/x%252Fy" in
+      let%bind () = check_get "/relations/target/x%252Fy" "x%2Fy" in
+      let%bind () =
+        check_get "/relations/source/value%252F" "/relations/target/value%252F"
+      in
+      let%bind () = check_get "/relations/target/value%252F" "value%2F" in
+      let%bind () = check_get "/relations/source/a%2Fb" "/relations/target/a%2Fb" in
+      check_get "/relations/target/a%2Fb" "a/b"
+    ;;
+
     let run () =
+      let%bind () = check_relation () in
       let%bind pretty = H.call app `GET "/pretty-json" in
       check_response pretty ~status:202 ~content_type:(Some "application/json");
       let%bind pretty_body = body pretty in

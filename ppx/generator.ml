@@ -399,7 +399,54 @@ let apply_defs ~loc = function
       Typed_endpoint.Json_schema.Deriver.with_definitions ![%e edv] ppx_result]
 ;;
 
-let str_type_decl ~ctxt ast removed_tuple_flag flag_ocaml_doc strict no_yojson =
+let record_fields enabled type_decls ~f =
+  if Option.value enabled ~default:false then
+    List.concat_map
+      (fun td ->
+         let td = name_type_params_in_td td in
+         match td.ptype_kind with
+         | Ptype_record fields -> List.map (f td) fields
+         | _ -> [])
+      type_decls
+  else
+    []
+;;
+
+let field_declaration td field =
+  let loc = field.pld_loc in
+  let name = { txt = td.ptype_name.txt ^ "_field_" ^ field.pld_name.txt; loc } in
+  let record = core_type_of_type_declaration td in
+  let longident =
+    { txt = Ldot (Ldot (Lident "Typed_endpoint", "Json_field"), "t"); loc }
+  in
+  let typ = ptyp_constr ~loc longident [ record; field.pld_type ] in
+  name, record, [%type: unit -> [%t typ]]
+;;
+
+let field_signature td field =
+  let loc = field.pld_loc in
+  let name, _, type_ = field_declaration td field in
+  psig_value ~loc (value_description ~loc ~name ~type_ ~prim:[])
+;;
+
+let field_structure td field =
+  let loc = field.pld_loc in
+  let name, record, type_ = field_declaration td field in
+  let key =
+    Option.fold (Attrs.ld_key field) ~none:field.pld_name.txt ~some:(fun key -> key.txt)
+  in
+  let label = { txt = Lident field.pld_name.txt; loc } in
+  let body =
+    [%expr
+      fun () ->
+        Typed_endpoint.Json_field.Deriver.field
+          [%e estring ~loc key]
+          (fun (record : [%t record]) -> [%e pexp_field ~loc [%expr record] label])]
+  in
+  [%stri let[@warning "-32"] [%p ppat_var ~loc name] = ([%e body] : [%t type_])]
+;;
+
+let str_schema ~ctxt ast removed_tuple_flag flag_ocaml_doc strict no_yojson =
   let loc = Expansion_context.Deriver.derived_item_loc ctxt in
   let config =
     Attrs.configure
@@ -497,7 +544,12 @@ let str_type_decl ~ctxt ast removed_tuple_flag flag_ocaml_doc strict no_yojson =
   | _, _ -> [%str [%ocaml.error "typed-endpoint-ppx: unsupported type"]]
 ;;
 
-let sig_type_decl ~ctxt ast removed_tuple_flag flag_ocaml_doc strict no_yojson =
+let str_type_decl ~ctxt ast removed_tuple_flag flag_ocaml_doc strict no_yojson fields =
+  str_schema ~ctxt ast removed_tuple_flag flag_ocaml_doc strict no_yojson
+  @ record_fields fields (snd ast) ~f:field_structure
+;;
+
+let sig_type_decl ~ctxt ast removed_tuple_flag flag_ocaml_doc strict no_yojson fields =
   let loc = Expansion_context.Deriver.derived_item_loc ctxt in
   let _config =
     Attrs.configure
@@ -512,6 +564,7 @@ let sig_type_decl ~ctxt ast removed_tuple_flag flag_ocaml_doc strict no_yojson =
   match snd ast with
   | _ :: _ as type_decls ->
     List.map (fun td -> schema_signature ~loc (name_type_params_in_td td)) type_decls
+    @ record_fields fields type_decls ~f:field_signature
   | [] ->
     let ext = Location.error_extensionf ~loc "typed-endpoint-ppx: unsupported type" in
     [ psig_extension ~loc ext [] ]

@@ -16,5 +16,8 @@ Opium-приложения есть отдельное [руководство �
 [ADR 0002](adr/0002-openapi-first-codegen.md), дальнейшие направления — в
 [плане развития](roadmap.md).
 
+Построение URL и OpenAPI Links из одной декларации перехода описано в
+[ADR 0003](adr/0003-typed-hypermedia-relations.md).
+
 Явные преобразования Domain ↔ DTO для обоих режимов описаны в
 [руководстве по mapping](mapping.md).

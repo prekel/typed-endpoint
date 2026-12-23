@@ -110,6 +110,36 @@ let handler =
 ;;
 
 let () =
+  let route =
+    get / "%3Aid" / "%2A%2A" / "a%2Fb" /: arg "id" (Parameter.string ())
+    |> documented
+    |> accepts Request.empty
+    |> returns (case `OK (Response.text ()))
+    ==> fun id ok request () ->
+    assert (String.equal id (Dream.param request "id"));
+    respond ok id
+  in
+  let handler =
+    compile_exn [ Group.make_with_context ~context:Context.request [ route ] ]
+    |> Compiled.app
+    |> Typed_endpoint_dream.router
+  in
+  let call target =
+    Dream.test ~prefix:"/api" handler (Dream.request ~method_:`GET ~target "")
+  in
+  let response = call "/api/%3Aid/%2A%2A/a%2Fb/value%252F" in
+  assert (Dream.status_to_int (Dream.status response) = 200);
+  assert (String.equal (Lwt_main.run (Dream.body response)) "value%2F");
+  List.iter
+    [ "/api/other/%2A%2A/a%2Fb/1"
+    ; "/api/%3Aid/other/a%2Fb/1"
+    ; "/api/%3Aid/%2A%2A/a%252Fb/1"
+    ; "/api/%3Aid/%2A%2A/a/b/1"
+    ]
+    ~f:(fun target -> assert (Dream.status_to_int (Dream.status (call target)) = 404))
+;;
+
+let () =
   let request =
     Dream.request
       ~method_:`POST

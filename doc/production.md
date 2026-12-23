@@ -246,8 +246,11 @@ wildcard-синтаксис; список отрендеренных `:capture` 
 типизированных path-параметров.
 Capture names допускают ASCII letters, digits, underscore и непустые части,
 разделённые точками. Статические сегменты и group prefixes отклоняют пробелы,
-controls, `?`, `#` и невалидные percent escapes. Статические braces экранируются
-в OpenAPI и `Route_info`, сохраняя отличие от captures.
+controls, `?`, `#` и невалидные percent escapes. Отдельный сегмент `%2F`
+отклоняется при компиляции, поскольку `Uri.path` превращает его в разделитель.
+По той же причине `Href.of_uri` и `Relation.href` отклоняют значение `"/"`
+для path-параметра. Значение `"a/b"` сохраняется как один сегмент `a%2Fb`.
+Статические braces экранируются в OpenAPI и `Route_info`, сохраняя отличие от captures.
 Корневой route внутри prefix нормализуется в `/v1`, а не `/v1/`.
 Перед публикацией документа задайте `Openapi.Config` с title, version,
 description и servers.
@@ -269,9 +272,10 @@ Petstore включает отступы только для `/openapi.json`; о
 
 Backend возвращает текст с `Content-Type: text/plain; charset=utf-8`, HTML с
 `text/html; charset=utf-8`, JSON с `application/json`, а body-less response без
-`Content-Type`. Встроенные роутеры Dream, Eio и testing добавляют `Allow` к
-ответу 405; Opium adapter обеспечивает ту же семантику одним mount-level
-middleware.
+`Content-Type`. При ответе 405 заголовок `Allow` перечисляет методы всех
+маршрутов, совпавших с путём запроса. Для `GET /pets/:id` и `POST /pets/new`
+запрос `PUT /pets/new` получает `Allow: GET, POST`. В Opium за это отвечает
+middleware, подключаемый при монтировании маршрутов.
 
 Capability `Response.case` статически связывает status и payload с веткой
 handler. Capability можно сохранить вне handler, поэтому перед рендерингом
