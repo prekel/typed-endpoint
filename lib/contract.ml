@@ -321,6 +321,7 @@ module Compile_error = struct
         ; path : string
         ; status : int
         }
+    | Invalid_application_body_limit of int
     | Invalid_body_limit of
         { meth : string
         ; path : string
@@ -424,6 +425,8 @@ module Compile_error = struct
       ^ meth
       ^ " "
       ^ path
+    | Invalid_application_body_limit limit ->
+      "invalid application body limit " ^ Int.to_string limit
     | Invalid_body_limit { meth; path; max_body_bytes } ->
       "invalid body limit " ^ Int.to_string max_body_bytes ^ ": " ^ meth ^ " " ^ path
     | Invalid_json_media_types { meth; path; media_types } ->

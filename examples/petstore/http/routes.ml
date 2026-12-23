@@ -69,18 +69,18 @@ struct
       B.respond_json (`Assoc [ "status", `String "ok" ]))
   ;;
 
-  let compile ?(interceptors = []) ~auth ~database () =
+  let compile ?(interceptors = []) ?max_body_bytes ~auth ~database () =
     let api =
       Pet_controller.groups ~auth ~database
       @ Store_controller.groups ~auth ~database
       @ User_controller.groups ~auth ~database
     in
-    let compiled = compile_exn api in
+    let compiled = compile_exn ?max_body_bytes api in
     let runtime =
       Group.make
         ~description:"Runtime endpoints"
         (openapi_route compiled :: health :: List.map Api_docs.pages ~f:docs_page)
     in
-    compile_exn ~interceptors (api @ [ runtime ])
+    compile_exn ~interceptors ?max_body_bytes (api @ [ runtime ])
   ;;
 end

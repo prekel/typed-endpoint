@@ -190,6 +190,60 @@ let binary_route =
 
 let call = Typed_endpoint_testing.Client.call
 
+let%test_unit "each compilation sets its own body ceiling across groups" =
+  let text =
+    post / "text"
+    |> documented
+    |> accepts (Request.text ())
+    |> returns (case `OK (Response.empty ()))
+    ==> fun ok () body ->
+    let%bind result = Request_body.read body in
+    match result with
+    | Ok _ -> respond ok ()
+    | Error error -> Request_body.reject error
+  in
+  let groups = [ group [ text ]; group ~decode_error [ echo_route (); binary_route ] ] in
+  let small = compile_exn ~max_body_bytes:8 groups |> Compiled.app in
+  let large = compile_exn ~max_body_bytes:1_048_577 groups |> Compiled.app in
+  let default = compile_exn groups |> Compiled.app in
+  let check app path media_type size expected =
+    let response =
+      call
+        app
+        ~headers:[ "content-type", media_type ]
+        ~body:(String.make size 'x')
+        `POST
+        path
+    in
+    assert (Typed_endpoint_testing.Response.status response = expected)
+  in
+  check small "/text" "text/plain" 8 200;
+  check small "/text" "text/plain" 9 413;
+  check small "/binary" "application/octet-stream" 5 413;
+  check large "/text" "text/plain" 1_048_577 200;
+  check default "/text" "text/plain" 1_048_577 413
+;;
+
+let%expect_test "the application ceiling caps larger JSON limits before decoding" =
+  let app =
+    compile_exn ~max_body_bytes:8 [ group ~decode_error [ echo_route () ] ]
+    |> Compiled.app
+  in
+  let response =
+    call
+      app
+      ~headers:[ "content-type", "application/json" ]
+      ~body:"123456789"
+      `POST
+      "/items"
+  in
+  Stdlib.Printf.printf
+    "%d %s"
+    (Typed_endpoint_testing.Response.status response)
+    (Typed_endpoint_testing.Response.body response);
+  [%expect {| 413 {"kind":"body_too_large","message":"8"} |}]
+;;
+
 module Counting_backend = struct
   include Typed_endpoint_testing
 
@@ -408,7 +462,8 @@ let%expect_test "named schemas are components and operations use references" =
 
 let%expect_test "OpenAPI declares every automatic body error status" =
   let document =
-    compile_exn [ group ~decode_error [ echo_route () ] ] |> Compiled.openapi
+    compile_exn ~max_body_bytes:8 [ group ~decode_error [ echo_route () ] ]
+    |> Compiled.openapi
   in
   let open Yojson.Safe.Util in
   let responses =
@@ -1240,6 +1295,14 @@ let%expect_test "typed response cases cover arbitrary statuses" =
 let%expect_test "invalid body limits are rejected" =
   print_compile_errors [ group ~decode_error [ echo_route ~max_body_bytes:0 () ] ];
   [%expect {| invalid body limit 0: post /items |}]
+;;
+
+let%test_unit "application limits must be positive even without body declarations" =
+  List.iter [ 0; -1 ] ~f:(fun max_body_bytes ->
+    match compile ~max_body_bytes [] with
+    | Error [ Compile_error.Invalid_application_body_limit limit ] ->
+      assert (limit = max_body_bytes)
+    | _ -> failwith "expected an invalid application body limit")
 ;;
 
 let%expect_test "unknown OAuth scopes are rejected" =

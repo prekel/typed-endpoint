@@ -62,9 +62,11 @@ module Make
   (** Collects stateless controller groups and adds runtime-only health,
       OpenAPI, and documentation UI endpoints. [database] is the sole runtime
       application resource; repository and service selection remains visible
-      in the functor application. *)
+      in the functor application. [max_body_bytes] caps each typed request
+      body across all controllers. *)
   val compile
     :  ?interceptors:Endpoint.interceptor list
+    -> ?max_body_bytes:int
     -> auth:auth
     -> database:Database.t
     -> unit

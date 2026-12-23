@@ -415,6 +415,8 @@ module Compile_error : sig
         ; status : int
         }
     (** A status that forbids content was associated with a text or JSON representation. *)
+    | Invalid_application_body_limit of int
+    (** The application-wide body limit is zero or negative. *)
     | Invalid_body_limit of
         { meth : string
         ; path : string

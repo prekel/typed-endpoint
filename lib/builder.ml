@@ -835,37 +835,47 @@ module Make (B : Backend.S) = struct
   module Request = struct
     let default_max_body_bytes = 1_048_576
 
-    type _ t =
-      | Empty : unit t
+    type _ spec =
+      | Empty : unit spec
       | JSON :
           { payload : (module Request_payload.S with type t = 'a)
           ; max_body_bytes : int
           ; media_types : string list
           }
-          -> 'a Request_body.t t
+          -> 'a Request_body.t spec
       | PlainText :
           { metadata : Documentation.t
           ; max_body_bytes : int
           }
-          -> string Request_body.t t
+          -> string Request_body.t spec
       | Binary :
           { metadata : Documentation.t
           ; max_body_bytes : int
           }
-          -> string Request_body.t t
+          -> string Request_body.t spec
 
-    let empty = Empty
+    type 'a t = app_limit:int option -> 'a spec
+
+    let body_limit ~app_limit ~max_body_bytes =
+      match app_limit, max_body_bytes with
+      | None, None -> default_max_body_bytes
+      | Some limit, None | None, Some limit -> limit
+      | Some app, Some endpoint -> Int.min app endpoint
+    ;;
+
+    let empty ~app_limit:_ = Empty
 
     let json
           (type a)
-          ?(max_body_bytes = default_max_body_bytes)
+          ?max_body_bytes
           ?(media_types = [ "application/json" ])
           (module R : Request_payload.S with type t = a)
-      : a Request_body.t t
+          ~app_limit
+      : a Request_body.t spec
       =
       JSON
         { payload = (module R)
-        ; max_body_bytes
+        ; max_body_bytes = body_limit ~app_limit ~max_body_bytes
         ; media_types =
             List.dedup_and_sort
               (List.map media_types ~f:String.lowercase)
@@ -873,16 +883,22 @@ module Make (B : Backend.S) = struct
         }
     ;;
 
-    let text ?(max_body_bytes = default_max_body_bytes) ?(description = "") ()
-      : string Request_body.t t
+    let text ?max_body_bytes ?(description = "") () ~app_limit
+      : string Request_body.t spec
       =
-      PlainText { metadata = Documentation.v ~description (); max_body_bytes }
+      PlainText
+        { metadata = Documentation.v ~description ()
+        ; max_body_bytes = body_limit ~app_limit ~max_body_bytes
+        }
     ;;
 
-    let binary ?(max_body_bytes = default_max_body_bytes) ?(description = "") ()
-      : string Request_body.t t
+    let binary ?max_body_bytes ?(description = "") () ~app_limit
+      : string Request_body.t spec
       =
-      Binary { metadata = Documentation.v ~description (); max_body_bytes }
+      Binary
+        { metadata = Documentation.v ~description ()
+        ; max_body_bytes = body_limit ~app_limit ~max_body_bytes
+        }
     ;;
   end
 
@@ -1205,7 +1221,7 @@ module Make (B : Backend.S) = struct
       |> String.lowercase)
   ;;
 
-  let request_argument : type req. req Request.t -> B.req -> req =
+  let request_argument : type req. req Request.spec -> B.req -> req =
     fun spec req0 ->
     match spec with
     | Request.Empty -> ()
@@ -1358,7 +1374,7 @@ module Make (B : Backend.S) = struct
     ; pattern : ('h, 'terminal) path
     ; invoke : 'terminal -> 'context -> 'req -> reply B.io
     ; context : 'context Context.t
-    ; request : 'req Request.t
+    ; request : 'req Request.spec
     ; responses : response_cases
     ; metadata : Operation_metadata.t option
     ; decode_error : Decode_error_response.t option
@@ -1375,7 +1391,7 @@ module Make (B : Backend.S) = struct
         ?decode_error
         ~(invoke : terminal -> context -> req -> reply B.io)
         ~(context : context Context.t)
-        ~(request : req Request.t)
+        ~(request : req Request.spec)
         ~(path : (h, terminal) path)
         ~(responses : response_cases)
         ()
@@ -1433,7 +1449,8 @@ module Make (B : Backend.S) = struct
   ;;
 
   module Openapi_adapter = struct
-    let request_body_spec_of_request : type req. req Request.t -> Contract.request_body =
+    let request_body_spec_of_request : type req. req Request.spec -> Contract.request_body
+      =
       fun r ->
       match r with
       | Request.Empty -> Contract.No_body
@@ -1586,7 +1603,7 @@ module Make (B : Backend.S) = struct
     ;;
 
     let request_decode_statuses
-      : type request. request Request.t -> Status.client_error list
+      : type request. request Request.spec -> Status.client_error list
       = function
       | Request.Empty -> []
       | Request.PlainText _ -> [ `Request_entity_too_large; `Unsupported_media_type ]
@@ -1645,29 +1662,32 @@ module Make (B : Backend.S) = struct
   type endpoint_route = route
 
   module Group = struct
-    type t =
+    type resolved =
       { prefix : string list
       ; metadata : Operation_metadata.t
       ; routes : endpoint_route list
       ; decode_error : Decode_error_response.t option
       }
 
-    type 'context route = Contextual_route of ('context Context.t -> endpoint_route)
+    type t = app_limit:int option -> resolved
+
+    type 'context route =
+      | Contextual_route of ('context Context.t -> app_limit:int option -> endpoint_route)
 
     let v ?(prefix = []) ?decode_error ~metadata routes =
       { prefix; metadata; routes; decode_error }
     ;;
 
     let make ?prefix ?decode_error ?summary ?tags ?deprecated ?(description = "") routes =
-      v
-        ?prefix
-        ?decode_error
-        ~metadata:(Operation_metadata.v ?summary ?tags ?deprecated ~description ())
-        routes
+      let metadata = Operation_metadata.v ?summary ?tags ?deprecated ~description () in
+      let group = v ?prefix ?decode_error ~metadata routes in
+      fun ~app_limit:_ -> group
     ;;
 
-    let v_with_context ?prefix ?decode_error ~metadata ~context routes =
-      let routes = List.map routes ~f:(fun (Contextual_route attach) -> attach context) in
+    let v_with_context ?prefix ?decode_error ~metadata ~context routes ~app_limit =
+      let routes =
+        List.map routes ~f:(fun (Contextual_route attach) -> attach context ~app_limit)
+      in
       v ?prefix ?decode_error ~metadata routes
     ;;
 
@@ -1716,7 +1736,8 @@ module Make (B : Backend.S) = struct
       }
   ;;
 
-  let build_app ~decode_error ~interceptors (groups : Group.t list) : B.app_builder =
+  let build_app ~decode_error ~interceptors (groups : Group.resolved list) : B.app_builder
+    =
     let compile_route
           ~(prefix : string)
           ~(decode_error : Decode_error_response.t)
@@ -1836,6 +1857,7 @@ module Make (B : Backend.S) = struct
           ; path : string
           ; status : int
           }
+      | Invalid_application_body_limit of int
       | Invalid_body_limit of
           { meth : string
           ; path : string
@@ -1898,9 +1920,18 @@ module Make (B : Backend.S) = struct
   let compile
         ?(decode_error = Decode_error_response.default)
         ?(interceptors = [])
+        ?max_body_bytes
         (groups : Group.t list)
     : (Compiled.t, Compile_error.t list) Result.t
     =
+    let open Result.Let_syntax in
+    let%bind () =
+      match max_body_bytes with
+      | Some limit when limit <= 0 ->
+        Error [ Compile_error.Invalid_application_body_limit limit ]
+      | _ -> Ok ()
+    in
+    let groups = List.map groups ~f:(fun resolve -> resolve ~app_limit:max_body_bytes) in
     let contract_groups =
       List.map groups ~f:(fun group ->
         let decode_error = Option.value group.decode_error ~default:decode_error in
@@ -1909,13 +1940,12 @@ module Make (B : Backend.S) = struct
         ; routes = List.map group.routes ~f:(fun route -> route.contract decode_error)
         })
     in
-    Contract.compile contract_groups
-    |> Result.map ~f:(fun contract ->
-      { Compiled.contract; app = build_app ~decode_error ~interceptors groups })
+    let%map contract = Contract.compile contract_groups in
+    { Compiled.contract; app = build_app ~decode_error ~interceptors groups }
   ;;
 
-  let compile_exn ?decode_error ?interceptors groups =
-    match compile ?decode_error ?interceptors groups with
+  let compile_exn ?decode_error ?interceptors ?max_body_bytes groups =
+    match compile ?decode_error ?interceptors ?max_body_bytes groups with
     | Ok compiled -> compiled
     | Error errors ->
       errors
@@ -2296,7 +2326,7 @@ module Make (B : Backend.S) = struct
   let ( ==> ) ready handler =
     let (Ready { requested = { documented; request }; responses }) = ready in
     Group.Contextual_route
-      (fun context ->
+      (fun context ~app_limit ->
         make_route
           ~context
           ~invoke:(fun handler context body ->
@@ -2308,7 +2338,7 @@ module Make (B : Backend.S) = struct
           ?operation_id:documented.operation_id
           ?description:documented.description
           ?decode_error:documented.decode_error
-          ~request
+          ~request:(request ~app_limit)
           ~path:documented.path
           ~responses:responses.Response.declarations
           handler)

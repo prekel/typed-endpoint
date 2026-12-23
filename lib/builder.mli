@@ -724,7 +724,9 @@ module Make (B : Backend.S) : sig
   end
 
   (** Request-body declarations and runtime decoding. JSON, text, and binary
-      bodies default to a 1,048,576-byte limit; explicit limits must be positive.
+      bodies inherit the application limit from {!compile}, defaulting to
+      1,048,576 bytes when neither limit is set. An explicit positive endpoint
+      limit can tighten the application limit.
       Declaring a body is lazy: the handler must call {!Request_body.read} to
       perform media-type, size, and payload validation. *)
   module Request : sig
@@ -1250,6 +1252,8 @@ module Make (B : Backend.S) : sig
           }
       (** A declared 204, 205, or 304 response carries a text or JSON payload
           instead of an empty representation. *)
+      | Invalid_application_body_limit of int
+      (** The application-wide body limit is zero or negative. *)
       | Invalid_body_limit of
           { meth : string
           ; path : string
@@ -1347,14 +1351,20 @@ module Make (B : Backend.S) : sig
   end
 
   (** Validates route declarations and produces their common contract.
-          Endpoint decode-error policies take precedence over group policies, which
-          take precedence over [decode_error]. When none is supplied, the safe
-          {!Decode_error_response.default} policy is used. Runtime routes are
-          ordered by specificity, so a static segment takes precedence over a
-          capture at the same position regardless of declaration order. *)
+      [max_body_bytes] is a positive ceiling for each {!Request_body.read}
+      across all groups. The smaller of the application and endpoint limits
+      applies. With neither set, the limit is 1,048,576 bytes. Raw backend
+      reads and {!Unsafe.route} are outside this policy.
+
+      Endpoint decode-error policies take precedence over group policies, which
+      take precedence over [decode_error]. When none is supplied, the safe
+      {!Decode_error_response.default} policy is used. Runtime routes are
+      ordered by specificity, so a static segment takes precedence over a
+      capture at the same position regardless of declaration order. *)
   val compile
     :  ?decode_error:Decode_error_response.t
     -> ?interceptors:interceptor list
+    -> ?max_body_bytes:int
     -> Group.t list
     -> (Compiled.t, Compile_error.t list) Result.t
 
@@ -1362,6 +1372,7 @@ module Make (B : Backend.S) : sig
   val compile_exn
     :  ?decode_error:Decode_error_response.t
     -> ?interceptors:interceptor list
+    -> ?max_body_bytes:int
     -> Group.t list
     -> Compiled.t
 end

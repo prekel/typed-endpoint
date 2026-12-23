@@ -134,7 +134,7 @@ inline; явно заданные имена схем сохраняются. С
 `Request.json`, `Request.text` и `Request.binary` передают handler значение
 `'a Request_body.t`. Тело не читается и `Content-Type` не проверяется, пока
 handler не вызовет `Request_body.read`. Первый вызов проверяет media type,
-читает тело с лимитом `max_body_bytes` (по умолчанию 1 МиБ для JSON) и
+читает тело с лимитом `max_body_bytes` (по умолчанию 1 МиБ) и
 возвращает `Result`; повторный вызов использует тот же результат. Например:
 
 ```ocaml
@@ -143,6 +143,16 @@ match pet with
 | Ok pet -> respond ok pet
 | Error error -> Request_body.reject error
 ```
+
+Чтобы разрешить до 10 МиБ на запрос для всех групп, передайте
+`~max_body_bytes` один раз в `compile` или `compile_exn`.
+
+```ocaml
+let compiled = compile_exn ~max_body_bytes:(10 * 1024 * 1024) groups
+```
+
+Если у маршрута также задан `~max_body_bytes` в `Request.json`, `Request.text`
+или `Request.binary`, применяется меньший из двух лимитов.
 
 `Request_body.reject` выбирает 400, 413 или 415 и применяет безопасный
 `Decode_error_response.default`. Ошибку можно изучить через

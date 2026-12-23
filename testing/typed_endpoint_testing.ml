@@ -405,6 +405,7 @@ module Backend_conformance = struct
 
     let app =
       compile_exn
+        ~max_body_bytes:256
         [ Group.make_with_context
             ~context:(Context.return ())
             ~description:"Backend conformance"
@@ -541,6 +542,15 @@ module Backend_conformance = struct
             let%map actual = body response in
             check (String.equal actual bytes) "binary response bytes")
       in
+      let%bind oversized_binary =
+        H.call
+          app
+          ~headers:[ "content-type", "application/octet-stream" ]
+          ~body:(String.make 257 'x')
+          `POST
+          "/binary"
+      in
+      check_response oversized_binary ~status:413 ~content_type:(Some "application/json");
       let%bind too_large =
         H.call
           app
