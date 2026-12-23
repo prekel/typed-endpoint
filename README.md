@@ -429,7 +429,7 @@ Opium использует отдельный шаг mount: `Compiled.app` во�
 ## Установка из GitHub
 
 Пакеты находятся в одном репозитории и требуют одинаковую версию.
-Скрипт ниже устанавливает текущий релиз `v0.4.1`, а если пакеты уже установлены —
+Скрипт ниже устанавливает текущий релиз `v0.4.3`, а если пакеты уже установлены —
 обновляет их до этой версии, предварительно заменяя существующие pin.
 Для установки всех пакетов нужен switch OCaml 5.1.1 или новее:
 
@@ -442,9 +442,12 @@ typed_endpoint_packages=(
   typed-endpoint-cohttp-lwt
   typed-endpoint-dream
   typed-endpoint-eio
+  typed-endpoint-openapi
+  typed-endpoint-mapper
+  typed-endpoint-mapper-ppx
 )
 for package in "${typed_endpoint_packages[@]}"; do
-  opam pin add -yn "$package" 'git+https://github.com/prekel/typed-endpoint.git#v0.4.1'
+  opam pin add -yn "$package" 'git+https://github.com/prekel/typed-endpoint.git#v0.4.3'
 done
 opam install "${typed_endpoint_packages[@]}"
 ```
