@@ -28,6 +28,7 @@
    (run %{bin:ocamlformat} --inplace %{targets}))))
 
 (library
+ (optional)
  (package typed-endpoint-openapi)
  (name grouped_api)
  (modules support dto operations server)

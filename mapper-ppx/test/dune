@@ -1,4 +1,5 @@
 (library
+ (optional)
  (package typed-endpoint-mapper-ppx)
  (name mapper_test)
  (modules

@@ -1,4 +1,5 @@
 (library
+ (optional)
  (package typed-endpoint-openapi)
  (name generator_test)
  (modules generator_test)

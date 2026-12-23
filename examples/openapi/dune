@@ -1,4 +1,5 @@
 (library
+ (optional)
  (package typed-endpoint-openapi)
  (name openapi_example)
  (modules domain pet_service pet_mapping pet_controller)
