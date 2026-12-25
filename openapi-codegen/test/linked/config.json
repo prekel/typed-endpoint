@@ -1,0 +1,7 @@
+{
+  "decode_errors": "auto",
+  "closed_all_of": "merge",
+  "unions": "variants",
+  "nullable_query": "literal_null",
+  "naming": {"fallback": "operation_id"}
+}

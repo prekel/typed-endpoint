@@ -8,7 +8,7 @@ OpenAPI 3.1.
 
 - `typed-endpoint` — framework-agnostic ядро;
 - `typed-endpoint-ppx` — typed JSON Schema deriver с wire-аннотациями Yojson;
-- `typed-endpoint-openapi` — генерация DTO и сервера из OpenAPI 3.0.3/3.2.1, общие типы для нескольких контрактов;
+- `typed-endpoint-openapi` — генерация DTO и сервера из OpenAPI 3.0.3/3.1.2/3.2.1, общие типы для нескольких контрактов и [пакетная генерация](doc/openapi_first.md#пакет-независимых-контрактов).
 - `typed-endpoint-mapper` и `typed-endpoint-mapper-ppx` — [deriving для рукописных DTO и внешние преобразования для generated DTO](doc/mapping.md);
 - `typed-endpoint-testing` — прямой in-memory backend для тестов без сервера;
 - `typed-endpoint-opium` — интеграция с Opium >= 0.17.1 и < 0.19.0;
@@ -319,6 +319,15 @@ OpenAPI выводит `style: form` и соответствующий `explode`
 позволяет связать собственный decoder списка элементов с типизированной
 схемой. Scalar query-codec с явной array-схемой отклоняется при компиляции.
 
+Для JSON в одном сегменте пути или значении query используйте
+`json_arg "selection" (module Selection)`. Для заголовков доступны
+`Header.required_json` и `Header.optional_json`. Модуль должен реализовать
+`Json_payload.S`. В OpenAPI эти параметры описываются через `content`.
+
+`Query.object_` принимает декодер пар ключ-значение и типизированную схему.
+Поддерживаются стили `form` и `deepObject`. Примеры форматов и команда
+`typed-endpoint-openapi validate` описаны в [руководстве](doc/openapi_first.md).
+
 Произвольные JSON-метаданные схемы добавляются через
 `Json_schema.with_extension`. Например, строковый
 query-параметр может документировать язык фильтрации конкретной сущности:
@@ -429,7 +438,7 @@ Opium использует отдельный шаг mount: `Compiled.app` во�
 ## Установка из GitHub
 
 Пакеты находятся в одном репозитории и требуют одинаковую версию.
-Скрипт ниже устанавливает текущий релиз `v0.4.3`, а если пакеты уже установлены —
+Скрипт ниже устанавливает текущий релиз `v0.5.0`, а если пакеты уже установлены —
 обновляет их до этой версии, предварительно заменяя существующие pin.
 Для установки всех пакетов нужен switch OCaml 5.1.1 или новее:
 
@@ -447,7 +456,7 @@ typed_endpoint_packages=(
   typed-endpoint-mapper-ppx
 )
 for package in "${typed_endpoint_packages[@]}"; do
-  opam pin add -yn "$package" 'git+https://github.com/prekel/typed-endpoint.git#v0.4.3'
+  opam pin add -yn "$package" 'git+https://github.com/prekel/typed-endpoint.git#v0.5.0'
 done
 opam install "${typed_endpoint_packages[@]}"
 ```

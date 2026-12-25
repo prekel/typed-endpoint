@@ -63,7 +63,9 @@ Typed-endpoint генерирует документ OpenAPI `3.1.0` из ско
 - `parameters` — частично: есть path, query и header со схемой, обязательностью
   и описанием; reserved headers `Accept`, `Content-Type` и `Authorization`
   отклоняются. `Query.csv`/`Query.repeated` задают `style: form` и `explode`
-  для query-массивов. Нет cookie, остальных стилей, `content` и примеров.
+  для query-массивов. Объекты поддерживают `form` и `deepObject`.
+  Для path, query и header доступен `content` с `application/json`.
+  Нет cookie, остальных стилей и примеров.
 - `requestBody` — частично: есть JSON, обычный текст и бинарное тело с
   `required=true`. Для JSON `Request.json ~media_types` публикует несколько
   конкретных media types с одним codec и схемой; по умолчанию — `application/json`.

@@ -1,0 +1,7 @@
+{
+  "decode_errors": "auto",
+  "naming": {
+    "type_name": {"select": "/x-model"},
+    "schema_identity": {"select": "/x-model"}
+  }
+}

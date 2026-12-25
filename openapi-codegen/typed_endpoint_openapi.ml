@@ -6,3 +6,5 @@ module Generated_file = Model.Generated_file
 
 let generate = Generator.generate
 let generate_sources = Generator.generate_sources
+let validate = Generator.validate
+let validate_sources = Generator.validate_sources

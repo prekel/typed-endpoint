@@ -115,7 +115,7 @@ let select json path =
       | _ -> None))
 ;;
 
-let last_segment p text =
+let fragment p text =
   let text =
     if String.is_prefix text ~prefix:"#" then
       String.drop_prefix text 1
@@ -129,10 +129,10 @@ let last_segment p text =
       if Char.equal text.[i] '%' then (
         if i + 2 >= String.length text then
           fail p "transform" "invalid percent escape";
-        let n =
-          try Int.of_string ("0x" ^ String.sub text ~pos:(i + 1) ~len:2) with
-          | _ -> fail p "transform" "invalid percent escape"
-        in
+        let hex = String.sub text ~pos:(i + 1) ~len:2 in
+        if not (String.for_all hex ~f:Char.is_hex_digit) then
+          fail p "transform" "invalid percent escape";
+        let n = Int.of_string ("0x" ^ hex) in
         Buffer.add_char b (Char.of_int_exn n);
         loop (i + 3))
       else (
@@ -140,7 +140,11 @@ let last_segment p text =
         loop (i + 1))
   in
   loop 0;
-  match List.last (parts p (Buffer.contents b)) with
+  Buffer.contents b
+;;
+
+let last_segment p text =
+  match List.last (parts p (fragment p text)) with
   | Some x when not (String.is_empty x) -> x
   | _ -> fail p "transform" "expected non-empty final segment"
 ;;
@@ -154,9 +158,31 @@ module Config = struct
   type t =
     { type_name : selector option
     ; schema_identity : selector option
+    ; decode_errors : [ `Strict | `Auto ]
+    ; nullable_query : [ `Reject | `Literal_null ]
+    ; object_query : [ `Schema | `Json ]
+    ; schema_constraints : [ `Strict | `Warn ]
+    ; closed_all_of : [ `Strict | `Merge ]
+    ; unions : [ `Strict | `Variants ]
+    ; invalid_name : [ `Strict | `Fallback ]
+    ; fallback : [ `Path | `Operation_id | `Tag ]
+    ; renames : (string * string) list
     }
 
-  let default = { type_name = None; schema_identity = None }
+  let default =
+    { type_name = None
+    ; schema_identity = None
+    ; decode_errors = `Strict
+    ; nullable_query = `Reject
+    ; object_query = `Schema
+    ; schema_constraints = `Strict
+    ; closed_all_of = `Strict
+    ; unions = `Strict
+    ; invalid_name = `Fallback
+    ; fallback = `Path
+    ; renames = []
+    }
+  ;;
 
   let of_yojson json =
     try
@@ -164,14 +190,33 @@ module Config = struct
        | `Assoc _ -> ()
        | _ -> fail "#/config" "config" "expected configuration object");
       List.iter (fields json) ~f:(fun (k, _) ->
-        if not (String.equal k "naming") then
+        if
+          not
+            (List.mem
+               [ "naming"
+               ; "decode_errors"
+               ; "nullable_query"
+               ; "object_query"
+               ; "schema_constraints"
+               ; "closed_all_of"
+               ; "unions"
+               ]
+               k
+               ~equal:String.equal)
+        then
           fail (child "#/config" k) "config" "unknown configuration field");
       let naming = Option.value (get json "naming") ~default:(`Assoc []) in
       (match naming with
        | `Assoc _ -> ()
        | _ -> fail "#/config/naming" "config" "expected naming object");
       List.iter (fields naming) ~f:(fun (k, _) ->
-        if not (List.mem [ "type_name"; "schema_identity" ] k ~equal:String.equal) then
+        if
+          not
+            (List.mem
+               [ "type_name"; "schema_identity"; "invalid_name"; "fallback"; "renames" ]
+               k
+               ~equal:String.equal)
+        then
           fail (child "#/config/naming" k) "config" "unknown naming field");
       let parse name =
         Option.map (get naming name) ~f:(fun x ->
@@ -190,7 +235,78 @@ module Config = struct
               fail "#/config/naming" "transform" "unknown transform");
           { select = pointer; transform })
       in
-      Ok { type_name = parse "type_name"; schema_identity = parse "schema_identity" }
+      let choice parent p key default choices =
+        match get parent key with
+        | None -> default
+        | value ->
+          (match
+             Option.bind value ~f:(function
+               | `String name -> List.Assoc.find choices name ~equal:String.equal
+               | _ -> None)
+           with
+           | Some result -> result
+           | None ->
+             fail
+               (child p key)
+               "config"
+               ("expected " ^ String.concat ~sep:" or " (List.map choices ~f:fst)))
+      in
+      let option key = choice json "#/config" key in
+      let name_option key = choice naming "#/config/naming" key in
+      let renames =
+        let p = "#/config/naming/renames" in
+        match get naming "renames" with
+        | None -> []
+        | Some (`Assoc entries) ->
+          List.map entries ~f:(fun (key, value) ->
+            let name = string (child p key) value in
+            if String.is_empty name then
+              fail (child p key) "config" "empty replacement name";
+            key, name)
+        | _ -> fail p "config" "expected an object of replacement names"
+      in
+      Ok
+        { type_name = parse "type_name"
+        ; schema_identity = parse "schema_identity"
+        ; decode_errors =
+            option
+              "decode_errors"
+              default.decode_errors
+              [ "strict", `Strict; "auto", `Auto ]
+        ; nullable_query =
+            option
+              "nullable_query"
+              default.nullable_query
+              [ "reject", `Reject; "literal_null", `Literal_null ]
+        ; object_query =
+            option
+              "object_query"
+              default.object_query
+              [ "schema", `Schema; "json", `Json ]
+        ; schema_constraints =
+            option
+              "schema_constraints"
+              default.schema_constraints
+              [ "strict", `Strict; "warn", `Warn ]
+        ; closed_all_of =
+            option
+              "closed_all_of"
+              default.closed_all_of
+              [ "strict", `Strict; "merge", `Merge ]
+        ; unions =
+            option "unions" default.unions [ "strict", `Strict; "variants", `Variants ]
+        ; invalid_name =
+            name_option
+              "invalid_name"
+              default.invalid_name
+              [ "strict", `Strict; "fallback", `Fallback ]
+        ; fallback =
+            name_option
+              "fallback"
+              default.fallback
+              [ "path", `Path; "operation_id", `Operation_id; "tag", `Tag ]
+        ; renames
+        }
     with
     | Invalid e -> Error [ e ]
   ;;
@@ -314,6 +430,8 @@ type node =
   ; base : string
   ; mutable name : string
   ; schema : Yojson.Safe.t
+  ; source_schema : Yojson.Safe.t
+  ; response : bool
   ; kind : kind
   }
 
@@ -329,6 +447,7 @@ and kind =
   | Nullable of node
   | Object of property list * node option
   | One_of of string * (string * node) list
+  | Union of node list
 
 and property =
   { wire : string
@@ -343,7 +462,14 @@ type parameter =
   ; field : string
   ; node : node
   ; required : bool
-  ; explode : bool
+  ; encoding :
+      [ `Scalar
+      | `Array of bool
+      | `Json
+      | `Form
+      | `Exploded of string list
+      | `Deep_object of string list
+      ]
   ; description : string option
   }
 
@@ -412,29 +538,316 @@ let metadata_keys config =
     Option.bind selector ~f:(fun x -> List.hd (parts "#/config" x.select)))
 ;;
 
-let dialect p = function
-  | `String
-      ( "https://spec.openapis.org/oas/3.2/dialect/2026-02-26"
-      | "https://json-schema.org/draft/2020-12/schema" ) -> ()
-  | _ -> fail p "dialect" "unsupported JSON Schema dialect"
-;;
+module Version = struct
+  type t =
+    | V3_0
+    | V3_1
+    | V3_2
+
+  let of_string value =
+    let numeric s =
+      (not (String.is_empty s))
+      && (String.length s = 1 || not (Char.equal s.[0] '0'))
+      && String.for_all s ~f:Char.is_digit
+    in
+    match String.split value ~on:'.' with
+    | [ "3"; minor; patch ] when numeric minor && numeric patch ->
+      (match minor with
+       | "0" -> V3_0
+       | "1" -> V3_1
+       | _ -> V3_2)
+    | _ -> fail "#/openapi" "version" "expected OpenAPI 3.<minor>.<patch>"
+  ;;
+
+  let baseline = function
+    | V3_0 -> "3.0.3"
+    | V3_1 -> "3.1.2"
+    | V3_2 -> "3.2.1"
+  ;;
+
+  let modern = function
+    | V3_0 -> false
+    | V3_1 | V3_2 -> true
+  ;;
+
+  let dialect version p value =
+    match version, value with
+    | V3_0, _ -> fail p "dialect" "requires OpenAPI 3.1 or later"
+    | V3_1, `String "https://spec.openapis.org/oas/3.1/dialect/base"
+    | V3_1, `String "https://spec.openapis.org/oas/3.1/dialect/2024-10-25"
+    | V3_1, `String "https://spec.openapis.org/oas/3.1/dialect/2024-11-10"
+    | V3_2, `String "https://spec.openapis.org/oas/3.2/dialect/2025-09-17"
+    | V3_2, `String "https://spec.openapis.org/oas/3.2/dialect/2026-02-26"
+    | _, `String "https://json-schema.org/draft/2020-12/schema" -> ()
+    | _ -> fail p "dialect" "unsupported JSON Schema dialect"
+  ;;
+end
 
 let is_schema_field ~modern k =
   List.mem schema_fields k ~equal:String.equal
   || (modern
       && List.mem
-           [ "const"; "examples"; "$schema"; "$id"; "$comment" ]
+           [ "const"
+           ; "examples"
+           ; "$schema"
+           ; "$id"
+           ; "$comment"
+           ; "propertyNames"
+           ; "if"
+           ; "then"
+           ; "else"
+           ; "patternProperties"
+           ; "unevaluatedProperties"
+           ]
            k
            ~equal:String.equal)
 ;;
 
-let rec clean ~modern config p json =
+let schema_key ~response id =
+  (if response then
+     "response:"
+   else
+     "request:")
+  ^ id
+;;
+
+let hidden_properties ~response schema =
+  let key =
+    if response then
+      "writeOnly"
+    else
+      "readOnly"
+  in
+  let branches = list (Option.value (get schema "allOf") ~default:(`List [])) in
+  List.concat_map (schema :: branches) ~f:(fun branch ->
+    fields (Option.value (get branch "properties") ~default:(`Assoc []))
+    |> List.filter_map ~f:(fun (name, value) ->
+      if boolean value key false then
+        Some name
+      else
+        None))
+;;
+
+(* Project the entire imported schema, including nested schemas that are emitted
+   inline. An open object must not accept an excluded field through its extras. *)
+let project ~response json =
+  let directional = ref false in
+  let rec visit ?(excluded = []) schema =
+    let excluded = hidden_properties ~response schema @ excluded in
+    match schema with
+    | `Assoc fs ->
+      `Assoc
+        (List.map fs ~f:(function
+           | "properties", `Assoc props ->
+             let closed =
+               Yojson.Safe.equal
+                 (Option.value (get schema "additionalProperties") ~default:`Null)
+                 (`Bool false)
+             in
+             let props =
+               List.filter_map props ~f:(fun (name, value) ->
+                 if boolean value "readOnly" false || boolean value "writeOnly" false then
+                   directional := true;
+                 if List.mem excluded name ~equal:String.equal then
+                   if closed then
+                     None
+                   else
+                     Some (name, `Bool false)
+                 else
+                   Some (name, visit value))
+             in
+             "properties", `Assoc props
+           | "patternProperties", `Assoc patterns ->
+             ( "patternProperties"
+             , `Assoc
+                 (List.map patterns ~f:(fun (pattern, value) -> pattern, visit value)) )
+           | "required", `List names ->
+             ( "required"
+             , `List
+                 (List.filter names ~f:(function
+                    | `String name -> not (List.mem excluded name ~equal:String.equal)
+                    | _ -> true)) )
+           | "allOf", `List branches ->
+             "allOf", `List (List.map branches ~f:(visit ~excluded))
+           | (("anyOf" | "oneOf") as key), `List branches ->
+             key, `List (List.map branches ~f:(fun value -> visit value))
+           | (("items" | "additionalProperties") as key), value -> key, visit value
+           | field -> field))
+    | value -> value
+  in
+  let schema = visit json in
+  schema, !directional
+;;
+
+let property_names schema =
+  let intersect left right =
+    match left, right with
+    | Some a, Some b -> Some (List.filter a ~f:(List.mem b ~equal:String.equal))
+    | None, v | v, None -> v
+  in
+  let names schema =
+    match get schema "propertyNames" with
+    | Some (`Bool false) -> Some []
+    | Some value ->
+      let enum =
+        Option.map (get value "enum") ~f:(fun values ->
+          List.map (list values) ~f:(string "#/propertyNames/enum"))
+      in
+      let const =
+        Option.map (get value "const") ~f:(fun v -> [ string "#/propertyNames/const" v ])
+      in
+      intersect enum const
+    | None -> None
+  in
+  let branches = list (Option.value (get schema "allOf") ~default:(`List [])) in
+  List.fold branches ~init:(names schema) ~f:(fun acc b -> intersect acc (names b))
+;;
+
+(* Closed, homogeneous dictionaries can enforce literal key patterns without
+   requiring an additional regular expression engine in generated servers. *)
+let literal_pattern pattern =
+  let start = String.is_prefix pattern ~prefix:"^" in
+  let value =
+    if start then
+      String.drop_prefix pattern 1
+    else
+      pattern
+  in
+  let stop = String.is_suffix value ~suffix:"$" in
+  let value =
+    if stop then
+      String.drop_suffix value 1
+    else
+      value
+  in
+  if String.equal pattern ".*" then
+    Some (`Prefix, "")
+  else if String.exists value ~f:(String.mem {p|.^$*+?()[]{}|\|p}) then
+    None
+  else
+    Some
+      ( (match start, stop with
+         | true, true -> `Equal
+         | true, false -> `Prefix
+         | false, true -> `Suffix
+         | false, false -> `Contains)
+      , value )
+;;
+
+let dictionary_patterns schema =
+  match
+    ( get schema "patternProperties"
+    , get schema "additionalProperties"
+    , get schema "properties" )
+  with
+  | ( Some (`Assoc ((_, first) :: _ as entries))
+    , Some (`Bool false)
+    , (None | Some (`Assoc [])) )
+    when List.for_all entries ~f:(fun (_, value) -> same first value) ->
+    Option.map
+      (Option.all (List.map entries ~f:(fun (key, _) -> literal_pattern key)))
+      ~f:(fun patterns -> first, patterns)
+  | _ -> None
+;;
+
+let check_property_names p = function
+  | `Bool _ -> ()
+  | `Assoc _ as value ->
+    (match get value "type" with
+     | None | Some (`String "string") -> ()
+     | _ -> fail (child p "type") "propertyNames" "expected string keys");
+    Option.iter (get value "enum") ~f:(fun v ->
+      let values = List.map (list v) ~f:(string (child p "enum")) in
+      if List.is_empty values || List.contains_dup values ~compare:String.compare then
+        fail (child p "enum") "propertyNames" "expected distinct nonempty key enum");
+    Option.iter (get value "const") ~f:(fun v ->
+      ignore (string (child p "const") v : string));
+    List.iter [ "oneOf"; "anyOf"; "allOf"; "not" ] ~f:(fun key ->
+      if Option.is_some (get value key) then
+        fail (child p key) "propertyNames" "unsupported key composition")
+  | _ -> fail p "propertyNames" "expected key schema"
+;;
+
+(* Only a two-branch union with an explicit null branch has a unique option
+   representation. Do not lose sibling constraints when unwrapping it. *)
+let nullable_any_of p ~source_schema schema =
+  let annotation = function
+    | "title"
+    | "description"
+    | "default"
+    | "example"
+    | "examples"
+    | "deprecated"
+    | "readOnly"
+    | "writeOnly"
+    | "$id"
+    | "$schema"
+    | "$comment" -> true
+    | key -> String.is_prefix key ~prefix:"x-"
+  in
+  let null_branch branch =
+    match List.filter (fields branch) ~f:(fun (key, _) -> not (annotation key)) with
+    | [ ("type", `String "null") ] | [ ("const", `Null) ] | [ ("enum", `List [ `Null ]) ]
+      -> true
+    | _ -> false
+  in
+  let unsupported () = fail p "composition" "unsupported composition" in
+  if
+    List.exists (fields source_schema) ~f:(fun (key, _) ->
+      not (String.equal key "anyOf" || annotation key))
+  then
+    unsupported ();
+  (* Preserve naming metadata from the original non-null branch. *)
+  match get source_schema "anyOf", get schema "anyOf" with
+  | Some (`List [ a; b ]), Some (`List [ first; second ]) ->
+    (match null_branch a, null_branch b with
+     | true, false -> "1", second
+     | false, true -> "0", first
+     | _ -> unsupported ())
+  | _ -> unsupported ()
+;;
+
+(* Validation can inspect sibling properties independently, but must never
+   register a partial object under a shared schema identity. *)
+exception Invalid_children
+
+let map_children ~report xs ~f =
+  let results =
+    List.map xs ~f:(fun x ->
+      try Some (f x) with
+      | Invalid e ->
+        report e.path e.code e.message;
+        None
+      | Invalid_children -> None)
+  in
+  match Option.all results with
+  | Some values -> values
+  | None -> raise Invalid_children
+;;
+
+let rec clean ~version ~report config p json =
+  let modern = Version.modern version in
   match json with
   | `Assoc f ->
+    let access key =
+      match get json key with
+      | None -> false
+      | Some (`Bool b) -> b
+      | Some _ -> fail (child p key) "type" "expected boolean"
+    in
+    let read_only = access "readOnly" in
+    let write_only = access "writeOnly" in
+    if read_only && write_only then
+      fail p "projection" "a property cannot be both readOnly and writeOnly";
     if modern then (
-      Option.iter (get json "$schema") ~f:(dialect (child p "$schema"));
+      Option.iter (get json "$schema") ~f:(Version.dialect version (child p "$schema"));
       if Option.is_some (get json "nullable") then
-        fail (child p "nullable") "schema" "use a null type union in OpenAPI 3.2.1";
+        fail
+          (child p "nullable")
+          "schema"
+          (Stdlib.Printf.sprintf
+             "use a null type union in OpenAPI %s"
+             (Version.baseline version));
       List.iter [ "exclusiveMinimum"; "exclusiveMaximum" ] ~f:(fun key ->
         match get json key with
         | None | Some (`Int _ | `Intlit _ | `Float _) -> ()
@@ -446,12 +859,22 @@ let rec clean ~modern config p json =
            && not (is_schema_field ~modern k)
          then
            None
-         else if List.mem [ "properties" ] k ~equal:String.equal then
+         else if modern && String.equal k "propertyNames" then (
+           check_property_names (child p k) v;
+           match v with
+           | `Bool _ -> Some (k, v)
+           | _ -> Some (k, clean ~version ~report config (child p k) v))
+         else if
+           String.equal k "properties" || (modern && String.equal k "patternProperties")
+         then (
+           (match v with
+            | `Assoc _ -> ()
+            | _ -> fail (child p k) "schema" "expected an object of schemas");
            Some
              ( k
              , `Assoc
-                 (List.map (fields v) ~f:(fun (name, v) ->
-                    name, clean ~modern config (child (child p k) name) v)) )
+                 (map_children ~report (fields v) ~f:(fun (name, v) ->
+                    name, clean ~version ~report config (child (child p k) name) v)) ))
          else if
            List.mem [ "items"; "additionalProperties" ] k ~equal:String.equal
            &&
@@ -459,13 +882,14 @@ let rec clean ~modern config p json =
            | `Assoc _ -> true
            | _ -> false
          then
-           Some (k, clean ~modern config (child p k) v)
+           Some (k, clean ~version ~report config (child p k) v)
          else if List.mem [ "allOf"; "oneOf"; "anyOf" ] k ~equal:String.equal then
            Some
              ( k
              , `List
                  (List.mapi (list v) ~f:(fun i v ->
-                    clean ~modern config (child (child p k) (Int.to_string i)) v)) )
+                    clean ~version ~report config (child (child p k) (Int.to_string i)) v))
+             )
          else if not (is_schema_field ~modern k || String.is_prefix k ~prefix:"x-") then
            fail
              (child p k)
@@ -516,11 +940,16 @@ let rec json_schema json =
                     else
                       "maximum"))
                 ~default:v
-            else if String.equal k "properties" then
+            else if List.mem [ "properties"; "patternProperties" ] k ~equal:String.equal
+            then
               `Assoc (List.map (fields v) ~f:(fun (name, s) -> name, json_schema s))
             else if List.mem [ "oneOf"; "allOf"; "anyOf" ] k ~equal:String.equal then
               `List (List.map (list v) ~f:json_schema)
-            else if List.mem [ "items"; "additionalProperties" ] k ~equal:String.equal
+            else if
+              List.mem
+                [ "items"; "additionalProperties"; "propertyNames" ]
+                k
+                ~equal:String.equal
             then
               json_schema v
             else

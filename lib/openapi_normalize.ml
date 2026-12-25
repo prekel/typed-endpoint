@@ -280,16 +280,16 @@ let document (document : Yojson.Safe.t) =
   let content json =
     map_object json ~f:(fun _ media -> map_field media "schema" ~f:render_schema)
   in
+  let parameter json =
+    json |> map_field_with "schema" render_schema |> map_field_with "content" content
+  in
   let response json =
     json
     |> map_field_with "content" content
     |> map_field_with "headers" (fun headers ->
-      map_object headers ~f:(fun _ header -> map_field header "schema" ~f:render_schema))
+      map_object headers ~f:(fun _ header -> parameter header))
   in
-  let render_parameters parameters =
-    map_list parameters ~f:(fun parameter ->
-      map_field parameter "schema" ~f:render_schema)
-  in
+  let render_parameters parameters = map_list parameters ~f:parameter in
   let document =
     map_field document "paths" ~f:(fun paths ->
       map_object paths ~f:(fun _ path -> map_field path "parameters" ~f:render_parameters))

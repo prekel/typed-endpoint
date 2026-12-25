@@ -14,9 +14,24 @@ end
 module Config : sig
   type t
 
-  (** No metadata selectors; names and identities come from operation locations. *)
+  (** No metadata selectors. Names and identities come from local references
+      or operation locations. Runtime and serialization overrides are disabled. *)
   val default : t
 
+  (** [decode_errors] defaults to ["strict"], requiring all reachable error
+      responses. ["auto"] uses the built-in JSON case for omitted statuses
+      and keeps typed mappings for explicitly declared responses.
+      [nullable_query="literal_null"] reserves a query value for null.
+      [object_query="json"] switches object parameters to JSON content.
+      [unions="variants"] permits provably disjoint untagged branches.
+      [closed_all_of="merge"] extends closed object branches with sibling
+      properties. [schema_constraints="warn"] preserves unsupported conditional
+      constraints in OpenAPI without enforcing them. Use [on_warning] to
+      collect diagnostics about changed semantics.
+
+      [naming.invalid_name] defaults to ["fallback"] for unusable type names.
+      [naming.fallback] chooses ["path"], ["operation_id"] or ["tag"].
+      [naming.renames] maps raw names to replacements before normalization. *)
   val of_yojson : Yojson.Safe.t -> (t, Diagnostic.t list) Result.t
 end
 
@@ -40,10 +55,17 @@ module Generated_file : sig
     }
 end
 
-(** Pure generation from dereferenced OpenAPI 3.0.3 or 3.2.1. Unsupported constructs
-    return diagnostics before the caller writes any files. *)
+(** Generates from OpenAPI 3.0.3, 3.1.2 or 3.2.1. Other patch
+    versions use the rules of their minor version. Later 3.x versions use
+    3.2.1 rules. Both fallbacks call [on_warning] once per document (ignored
+    by default). Document-local JSON Pointer references are resolved before
+    generation. Cycles and external resources produce diagnostics.
+    [collect_errors] gathers independent failures as in [validate] when true.
+    By default the first error stops generation. *)
 val generate
   :  ?config:Config.t
+  -> ?on_warning:(Diagnostic.t -> unit)
+  -> ?collect_errors:bool
   -> Yojson.Safe.t
   -> (Generated_file.t list, Diagnostic.t list) Result.t
 
@@ -51,8 +73,28 @@ val generate
     identities must have compatible schemas. Duplicate routes and operation IDs
     are rejected across documents. Sources are sorted by name for reproducibility;
     [Server.openapi_config] uses the first source's document metadata. Each
-    generated group also exposes [openapi_config] from its first source. *)
+    generated group also exposes [openapi_config] from its first source.
+    Version warnings follow [generate] and include the source name in [path]. *)
 val generate_sources
   :  ?config:Config.t
+  -> ?on_warning:(Diagnostic.t -> unit)
+  -> ?collect_errors:bool
   -> Source.t list
   -> (Generated_file.t list, Diagnostic.t list) Result.t
+
+(** Checks whether [generate] can handle the document, collecting independent
+    diagnostics in traversal order. Invalid prerequisites can prevent some
+    dependent checks. Warnings use the same callback as [generate]. *)
+val validate
+  :  ?config:Config.t
+  -> ?on_warning:(Diagnostic.t -> unit)
+  -> Yojson.Safe.t
+  -> (unit, Diagnostic.t list) Result.t
+
+(** Like [validate], including the shared checks performed by [generate_sources].
+    A diagnostic for a path parameter shared by several operations appears once. *)
+val validate_sources
+  :  ?config:Config.t
+  -> ?on_warning:(Diagnostic.t -> unit)
+  -> Source.t list
+  -> (unit, Diagnostic.t list) Result.t

@@ -27,6 +27,18 @@ let nullable codec = {
 let list codec = {
   decode = (function `List xs -> Result.all (List.map xs ~f:codec.decode) | _ -> Error "expected array");
   encode = (fun xs -> `List (List.map xs ~f:codec.encode)) }
+let restrict_keys ?(matches = fun _ -> true) ?allowed ?(excluded = []) codec =
+  let valid = function
+    | `Assoc fields ->
+      List.for_all fields ~f:(fun (key,_) ->
+        matches key && not (List.mem excluded key ~equal:String.equal)
+        && Option.for_all allowed ~f:(fun names -> List.mem names key ~equal:String.equal))
+    | _ -> true
+  in
+  { decode = (fun json -> if valid json then codec.decode json else Error "invalid object property name")
+  ; encode = (fun value ->
+      let json = codec.encode value in
+      if valid json then json else invalid_arg "invalid object property name") }
 let object_fields = function
   | `Assoc fields ->
     let keys = List.map fields ~f:fst in
@@ -61,6 +73,19 @@ let encode_extras known codec xs =
 let scalar codec ~string raw =
   if string then codec.decode (`String raw)
   else try codec.decode (Yojson.Safe.from_string raw) with Yojson.Json_error _ -> Error "invalid scalar"
+let nullable_scalar codec ~string raw =
+  if String.equal raw "null" then codec.decode `Null else scalar codec ~string raw
+let query_object codec ~fields ~additional values =
+  let open Result.Let_syntax in
+  let%bind properties =
+    values
+    |> List.map ~f:(fun (key, raw) ->
+      let kind = Option.value (List.Assoc.find fields key ~equal:String.equal) ~default:additional in
+      let%map value = scalar any ~string:(match kind with `String -> true | `Json -> false) raw in
+      key, value)
+    |> Result.all
+  in
+  codec.decode (`Assoc properties)
 let scalar_to_string codec value =
   match codec.encode value with `String x -> x | json -> Yojson.Safe.to_string json
 |}
@@ -77,6 +102,7 @@ val null : unit codec
 val any : Yojson.Safe.t codec
 val nullable : 'a codec -> 'a option codec
 val list : 'a codec -> 'a list codec
+val restrict_keys : ?matches:(string -> bool) -> ?allowed:string list -> ?excluded:string list -> 'a codec -> 'a codec
 val object_fields : Yojson.Safe.t -> ((string * Yojson.Safe.t) list, string) Result.t
 val required : (string * Yojson.Safe.t) list -> string -> 'a codec -> ('a,string) Result.t
 val optional : (string * Yojson.Safe.t) list -> string -> 'a codec -> ('a option,string) Result.t
@@ -88,6 +114,8 @@ val optional_field : string -> 'a codec -> 'a option -> (string * Yojson.Safe.t)
 val presence_field : string -> 'a codec -> 'a presence -> (string * Yojson.Safe.t) list
 val encode_extras : string list -> 'a codec -> (string * 'a) list -> (string * Yojson.Safe.t) list
 val scalar : 'a codec -> string:bool -> string -> ('a,string) Result.t
+val nullable_scalar : 'a codec -> string:bool -> string -> ('a,string) Result.t
+val query_object : 'a codec -> fields:(string * [ `String | `Json ]) list -> additional:[ `String | `Json ] -> (string * string) list -> ('a,string) Result.t
 val scalar_to_string : 'a codec -> 'a -> string
 |}
 ;;

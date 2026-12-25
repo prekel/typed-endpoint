@@ -227,11 +227,21 @@ type param_kind =
   | `Header
   ]
 
-(** Supported collection query representations. Absence denotes a scalar codec. *)
-type query_encoding =
+type query_object_encoding =
+  [ `Form
+  | `Exploded of string list
+  | `Deep_object of string list
+  ]
+
+type parameter_encoding =
   [ `Csv
   | `Repeated
+  | `Json
+  | `Object of query_object_encoding
   ]
+
+(** Pairs each declared member with the name consumed on the wire. *)
+val query_members : string -> query_object_encoding -> (string * string) list
 
 (** The documentation contract for a path, query, or header parameter. Path
     parameters are required by construction; query and header parameters may
@@ -241,7 +251,7 @@ type param =
   ; kind : param_kind
   ; required : bool
   ; schema : Schema.t
-  ; query_encoding : query_encoding option
+  ; parameter_encoding : parameter_encoding option
   ; metadata : Documentation.t
   }
 
@@ -282,6 +292,7 @@ type response_content =
     rendering. *)
 type response_header =
   { name : string
+  ; json : bool
   ; required : bool
   ; schema : Schema.t
   ; metadata : Documentation.t

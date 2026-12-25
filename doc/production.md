@@ -383,7 +383,11 @@ opam exec --switch=/tmp/typed-endpoint-ocaml-4.14.1 -- dune build --root . --bui
 
 Перед тегом выполняется `make release-check`: форматирование, build, tests,
 package smoke tests, install targets, opam lint и проверка whitespace.
-Эта цель уже включает `make check`, поэтому отдельно повторять её не нужно:
+Эта цель включает `make check` и установку `typed-endpoint-openapi` и
+`typed-endpoint-mapper-ppx` без `--with-test` в отдельных временных switch.
+Для проверки скрипт использует версию OCaml из активного switch и удаляет
+временные switch после завершения. Отдельно запустить эту проверку можно через
+`./scripts/production_install_check.sh`.
 
 ```sh
 make release-check

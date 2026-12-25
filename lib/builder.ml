@@ -447,15 +447,29 @@ module Parameter = struct
 end
 
 module Query = struct
-  type encoding = Contract.query_encoding
+  type encoding =
+    [ `Csv
+    | `Repeated
+    ]
+
+  type object_encoding = Contract.query_object_encoding
+
+  type 'a decoder =
+    | Array of encoding * (string list -> ('a, string) Result.t)
+    | Object of object_encoding * ((string * string) list -> ('a, string) Result.t)
 
   type 'a t =
-    { encoding : encoding
-    ; schema : 'a Json_schema.t
-    ; of_values : string list -> ('a, string) Result.t
+    { schema : 'a Json_schema.t
+    ; decoder : 'a decoder
     }
 
-  let v ~encoding ~schema ~of_values () = { encoding; schema; of_values }
+  let v ~encoding ~schema ~of_values () =
+    { schema; decoder = Array (encoding, of_values) }
+  ;;
+
+  let object_ ~encoding ~schema ~of_fields () =
+    { schema; decoder = Object (encoding, of_fields) }
+  ;;
 
   let collection
         (type a)
@@ -506,6 +520,26 @@ module Json_field = struct
     let field key _get = [ key ]
   end
 end
+
+module Json_payload = struct
+  module type S = sig
+    type t
+
+    val t_jsonschema : t Json_schema.t
+    val of_yojson : Yojson.Safe.t -> (t, string) Result.t
+    val to_yojson : t -> Yojson.Safe.t
+  end
+end
+
+let json_parameter (type a) (module D : Json_payload.S with type t = a) =
+  let of_string value =
+    match Yojson.Safe.from_string value with
+    | json -> D.of_yojson json
+    | exception Yojson.Json_error _ -> Error "invalid JSON parameter"
+  in
+  let to_string value = Yojson.Safe.to_string (D.to_yojson value) in
+  D.t_jsonschema, of_string, to_string
+;;
 
 module Header = struct
   module type S = sig
@@ -598,19 +632,39 @@ module Header = struct
       ()
   ;;
 
-  type _ t =
-    | Required : int * string * (module S with type t = 'a) -> 'a t
-    | Optional : int * string * (module S with type t = 'a) -> 'a option t
+  type 'a declaration =
+    { id : int
+    ; name : string
+    ; codec : (module S with type t = 'a)
+    ; json : bool
+    }
 
-  let required name codec = Required (fresh_declaration_id (), name, codec)
-  let optional name codec = Optional (fresh_declaration_id (), name, codec)
+  type _ t =
+    | Required : 'a declaration -> 'a t
+    | Optional : 'a declaration -> 'a option t
+
+  let declaration ~json name codec = { id = fresh_declaration_id (); name; codec; json }
+  let required name codec = Required (declaration ~json:false name codec)
+  let optional name codec = Optional (declaration ~json:false name codec)
+
+  let json_declaration name payload =
+    let schema, of_string, to_string = json_parameter payload in
+    declaration ~json:true name (v ~schema ~of_string ~to_string ())
+  ;;
+
+  let required_json name payload = Required (json_declaration name payload)
+  let optional_json name payload = Optional (json_declaration name payload)
 
   let name : type a. a t -> string = function
-    | Required (_, name, _) | Optional (_, name, _) -> name
+    | Required { name; _ } | Optional { name; _ } -> name
   ;;
 
   let id : type a. a t -> int = function
-    | Required (id, _, _) | Optional (id, _, _) -> id
+    | Required { id; _ } | Optional { id; _ } -> id
+  ;;
+
+  let json : type a. a t -> bool = function
+    | Required { json; _ } | Optional { json; _ } -> json
   ;;
 end
 
@@ -628,16 +682,6 @@ module Response_payload = struct
     type t
 
     val t_jsonschema : t Json_schema.t
-    val to_yojson : t -> Yojson.Safe.t
-  end
-end
-
-module Json_payload = struct
-  module type S = sig
-    type t
-
-    val t_jsonschema : t Json_schema.t
-    val of_yojson : Yojson.Safe.t -> (t, string) Result.t
     val to_yojson : t -> Yojson.Safe.t
   end
 end
@@ -740,12 +784,13 @@ module Make (B : Backend.S) = struct
   type 'a scalar_codec =
     { id : int
     ; decoder : (module Parameter.S with type t = 'a)
+    ; json : bool
     ; to_string : ('a -> string) option
     }
 
   type 'a query_codec =
     | Scalar_query of 'a scalar_codec
-    | Array_query of int * 'a Query.t * ('a -> string list) option
+    | Typed_query of int * 'a Query.t * ('a -> string list) option
 
   type (_, _) argument =
     | Scalar_argument : string * 'a scalar_codec -> ('a, [ `Scalar ]) argument
@@ -754,12 +799,27 @@ module Make (B : Backend.S) = struct
         -> ('a, [ `Query ]) argument
 
   let arg name decoder =
-    Scalar_argument (name, { id = fresh_declaration_id (); decoder; to_string = None })
+    Scalar_argument
+      (name, { id = fresh_declaration_id (); decoder; json = false; to_string = None })
   ;;
 
   let arg_with_encoder ~to_string name decoder =
     Scalar_argument
-      (name, { id = fresh_declaration_id (); decoder; to_string = Some to_string })
+      ( name
+      , { id = fresh_declaration_id ()
+        ; decoder
+        ; json = false
+        ; to_string = Some to_string
+        } )
+  ;;
+
+  let json_arg name payload =
+    let schema, of_string, to_string = json_parameter payload in
+    let decoder = Parameter.v ~schema ~of_string () in
+    Scalar_argument
+      ( name
+      , { id = fresh_declaration_id (); decoder; json = true; to_string = Some to_string }
+      )
   ;;
 
   let query_arg name codec = Query_argument (name, fresh_declaration_id (), codec, None)
@@ -772,13 +832,14 @@ module Make (B : Backend.S) = struct
     function
     | Scalar_argument (name, codec) -> name, Scalar_query codec
     | Query_argument (name, id, codec, to_values) ->
-      name, Array_query (id, codec, to_values)
+      name, Typed_query (id, codec, to_values)
   ;;
 
   type wire_value =
     | Absent
     | Scalar of string
     | Collection of string list
+    | Fields of (string * string) list
 
   type parameter_key =
     { id : int
@@ -823,7 +884,7 @@ module Make (B : Backend.S) = struct
 
   type route_parameter =
     { key : parameter_key
-    ; encoding : Query.encoding option
+    ; encoding : Contract.parameter_encoding option
     ; read : B.req -> (wire_value, string) Result.t
     ; prepare : wire_value -> (unit, string) Result.t
     }
@@ -1185,32 +1246,68 @@ module Make (B : Backend.S) = struct
 
     let with_description description policy = { policy with description }
 
-    let default =
-      json
-        ~payload:(module Default_decode_error_payload)
+    let default_case =
+      case
+        ~response:(Response.json (module Default_decode_error_payload))
         ~map:Default_decode_error_payload.of_decode_error
     ;;
+
+    let default = { select = (fun _ -> default_case); description = (fun _ -> None) }
   end
 
   let query_schema : type a. a query_codec -> a Json_schema.t = function
     | Scalar_query { decoder = (module P); _ } -> P.t_jsonschema
-    | Array_query (_, query, _) -> query.schema
+    | Typed_query (_, query, _) -> query.schema
   ;;
 
-  let query_encoding : type a. a query_codec -> Query.encoding option = function
-    | Scalar_query _ -> None
-    | Array_query (_, query, _) -> Some query.Query.encoding
+  let parameter_encoding : type a. a query_codec -> Contract.parameter_encoding option =
+    function
+    | Scalar_query codec ->
+      if codec.json then
+        Some `Json
+      else
+        None
+    | Typed_query (_, query, _) ->
+      Some
+        (match query.decoder with
+         | Array (encoding, _) -> (encoding :> Contract.parameter_encoding)
+         | Object (encoding, _) -> `Object encoding)
   ;;
 
-  let query_shape : type a. a query_codec -> string list -> (wire_value, unit) Result.t =
-    fun codec values ->
-    match codec, values with
-    | _, [] -> Ok Absent
-    | Scalar_query _, [ value ] -> Ok (Scalar value)
-    | Array_query (_, { encoding = `Csv; _ }, _), [ value ] ->
-      Ok (Collection (String.split value ~on:','))
-    | Array_query (_, { encoding = `Repeated; _ }, _), values -> Ok (Collection values)
-    | _ -> Error ()
+  let query_shape ~name codec req =
+    let open Result.Let_syntax in
+    let duplicate = Decode_error.Duplicate_parameter { source = `Query; name } in
+    match parameter_encoding codec with
+    | Some (`Object ((`Exploded _ | `Deep_object _) as encoding)) ->
+      let%map fields =
+        Contract.query_members name encoding
+        |> List.map ~f:(fun (key, wire) ->
+          match B.query req wire with
+          | [] -> Ok None
+          | [ value ] -> Ok (Some (key, value))
+          | _ -> Error duplicate)
+        |> Result.all
+      in
+      (match List.filter_opt fields with
+       | [] -> Absent
+       | fields -> Fields fields)
+    | encoding ->
+      (match encoding, B.query req name with
+       | _, [] -> Ok Absent
+       | (None | Some `Json), [ value ] -> Ok (Scalar value)
+       | Some `Repeated, values -> Ok (Collection values)
+       | Some `Csv, [ value ] -> Ok (Collection (String.split value ~on:','))
+       | Some (`Object `Form), [ value ] ->
+         let rec pairs acc = function
+           | [] -> Ok (Fields (List.rev acc))
+           | key :: data :: rest -> pairs ((key, data) :: acc) rest
+           | [ _ ] ->
+             Error
+               (Decode_error.Invalid_parameter
+                  { source = `Query; name; value; error = "expected key-value pairs" })
+         in
+         pairs [] (String.split value ~on:',')
+       | _ -> Error duplicate)
   ;;
 
   let decode_query : type a. a query_codec -> wire_value -> (a option, string) Result.t =
@@ -1219,19 +1316,40 @@ module Make (B : Backend.S) = struct
     | _, Absent -> Ok None
     | Scalar_query { decoder = (module P); _ }, Scalar value ->
       Result.map (P.of_string value) ~f:Option.some
-    | Array_query (_, query, _), Collection values ->
-      Result.map (query.of_values values) ~f:Option.some
+    | Typed_query (_, query, _), wire ->
+      let open Result.Let_syntax in
+      let%map decoded =
+        match query.decoder, wire with
+        | Array (_, of_values), Collection values -> of_values values
+        | Object (_, of_fields), Fields fields ->
+          if List.contains_dup (List.map fields ~f:fst) ~compare:String.compare then
+            Error "duplicate object property"
+          else
+            of_fields fields
+        | _ -> Error "incompatible query representation"
+      in
+      Some decoded
     | _ -> Error "incompatible query representation"
   ;;
 
-  let parse_query ~name codec values =
-    match query_shape codec values with
-    | Error () -> Error (Decode_error.Duplicate_parameter { source = `Query; name })
-    | Ok wire ->
-      decode_query codec wire
-      |> Result.map_error ~f:(fun error ->
-        Decode_error.Invalid_parameter
-          { source = `Query; name; value = List.hd_exn values; error })
+  let field_parts fields = List.concat_map fields ~f:(fun (k, v) -> [ k; v ])
+
+  let parse_query ~name codec req =
+    let open Result.Let_syntax in
+    let%bind wire = query_shape ~name codec req in
+    decode_query codec wire
+    |> Result.map_error ~f:(fun error ->
+      let value =
+        match wire with
+        | Scalar value -> value
+        | Fields fields -> String.concat ~sep:"," (field_parts fields)
+        | Collection (first :: _ as values) ->
+          (match parameter_encoding codec with
+           | Some `Csv -> String.concat ~sep:"," values
+           | _ -> first)
+        | Absent | Collection [] -> ""
+      in
+      Decode_error.Invalid_parameter { source = `Query; name; value; error })
   ;;
 
   let path_key name (codec : _ scalar_codec) =
@@ -1242,7 +1360,7 @@ module Make (B : Backend.S) = struct
     let id =
       match codec with
       | Scalar_query codec -> codec.id
-      | Array_query (id, _, _) -> id
+      | Typed_query (id, _, _) -> id
     in
     { id; name; location = `Query; required }
   ;;
@@ -1253,7 +1371,7 @@ module Make (B : Backend.S) = struct
 
   let encode_query : type a. a query_codec -> (a -> wire_value) option = function
     | Scalar_query codec -> encode_scalar codec
-    | Array_query (_, _, encode) ->
+    | Typed_query (_, _, encode) ->
       Option.map encode ~f:(fun encode value -> Collection (encode value))
   ;;
 
@@ -1282,7 +1400,7 @@ module Make (B : Backend.S) = struct
       let prepare = function
         | Scalar value -> Result.map (P.of_string value) ~f:ignore
         | Absent -> absent_parameter key
-        | Collection _ -> Error "expected a scalar path value"
+        | Collection _ | Fields _ -> Error "expected a scalar path value"
       in
       let read req = Ok (Scalar (B.param req name)) in
       { key; encoding = None; read; prepare } :: route_parameters rest
@@ -1299,10 +1417,10 @@ module Make (B : Backend.S) = struct
       | value -> Result.map (decode_query codec value) ~f:ignore
     in
     let read req =
-      query_shape codec (B.query req name)
-      |> Result.map_error ~f:(fun () -> "duplicate query parameter")
+      query_shape ~name codec req
+      |> Result.map_error ~f:(fun _ -> "invalid query representation")
     in
-    { key; encoding = query_encoding codec; read; prepare }
+    { key; encoding = parameter_encoding codec; read; prepare }
   ;;
 
   let path_to_string : type h f. (h, f) path -> string =
@@ -1365,18 +1483,18 @@ module Make (B : Backend.S) = struct
          apply_path rest handler' req0)
     | Query (name, codec, rest) ->
       let open Result.Let_syntax in
-      let%bind value = parse_query ~name codec (B.query req0 name) in
+      let%bind value = parse_query ~name codec req0 in
       apply_path rest (handler value) req0
     | QueryReq (name, codec, rest) ->
       let open Result.Let_syntax in
-      let%bind value = parse_query ~name codec (B.query req0 name) in
+      let%bind value = parse_query ~name codec req0 in
       (match value with
        | None -> Error (Decode_error.Missing_parameter { source = `Query; name })
        | Some value -> apply_path rest (handler value) req0)
     | Request_header (header, rest) ->
       let name = Header.name header in
       (match header with
-       | Header.Required (_, _, (module H)) ->
+       | Header.Required { codec = (module H); _ } ->
          (match B.header req0 name with
           | None -> Error (Decode_error.Missing_parameter { source = `Header; name })
           | Some raw ->
@@ -1386,7 +1504,7 @@ module Make (B : Backend.S) = struct
                  (Decode_error.Invalid_parameter
                     { source = `Header; name; value = raw; error })
              | Ok value -> apply_path rest (handler value) req0))
-       | Header.Optional (_, _, (module H)) ->
+       | Header.Optional { codec = (module H); _ } ->
          (match B.header req0 name with
           | None -> apply_path rest (handler None) req0
           | Some raw ->
@@ -1495,9 +1613,9 @@ module Make (B : Backend.S) = struct
   let encode_response_header : type a. a Header.t -> a -> (string * string) option =
     fun header value ->
     match header with
-    | Header.Required (_, name, (module H)) ->
+    | Header.Required { name; codec = (module H); _ } ->
       Some (validate_response_header name (H.to_string value))
-    | Header.Optional (_, name, (module H)) ->
+    | Header.Optional { name; codec = (module H); _ } ->
       Option.map value ~f:(fun value -> validate_response_header name (H.to_string value))
   ;;
 
@@ -1787,12 +1905,12 @@ module Make (B : Backend.S) = struct
       | Response.With_header (header, response) ->
         let name, required, schema, metadata =
           match header with
-          | Header.Required (_, name, (module H)) ->
+          | Header.Required { name; codec = (module H); _ } ->
             ( name
             , true
             , contract_schema H.t_jsonschema
             , documentation_of_schema H.t_jsonschema )
-          | Header.Optional (_, name, (module H)) ->
+          | Header.Optional { name; codec = (module H); _ } ->
             ( name
             , false
             , contract_schema H.t_jsonschema
@@ -1800,7 +1918,9 @@ module Make (B : Backend.S) = struct
         in
         let payload = response_payload_spec_of_response response in
         { payload with
-          headers = { Contract.name; required; schema; metadata } :: payload.headers
+          headers =
+            { Contract.name; required; schema; metadata; json = Header.json header }
+            :: payload.headers
         }
       | Response.Payload { payload; metadata } ->
         (match payload with
@@ -1844,10 +1964,14 @@ module Make (B : Backend.S) = struct
       match p with
       | End -> []
       | Static (_, rest) -> path_params rest
-      | Param (name, { decoder = (module P); _ }, rest) ->
+      | Param (name, { decoder = (module P); json; _ }, rest) ->
         { name
         ; kind = `Path
-        ; query_encoding = None
+        ; parameter_encoding =
+            (if json then
+               Some `Json
+             else
+               None)
         ; required = true
         ; schema = contract_schema P.t_jsonschema
         ; metadata = documentation_of_schema P.t_jsonschema
@@ -1859,7 +1983,7 @@ module Make (B : Backend.S) = struct
         ; kind = `Query
         ; required = false
         ; schema = contract_schema schema
-        ; query_encoding = query_encoding codec
+        ; parameter_encoding = parameter_encoding codec
         ; metadata = documentation_of_schema schema
         }
         :: path_params rest
@@ -1869,19 +1993,19 @@ module Make (B : Backend.S) = struct
         ; kind = `Query
         ; required = true
         ; schema = contract_schema schema
-        ; query_encoding = query_encoding codec
+        ; parameter_encoding = parameter_encoding codec
         ; metadata = documentation_of_schema schema
         }
         :: path_params rest
       | Request_header (header, rest) ->
         let name, required, schema, metadata =
           match header with
-          | Header.Required (_, name, (module H)) ->
+          | Header.Required { name; codec = (module H); _ } ->
             ( name
             , true
             , contract_schema H.t_jsonschema
             , documentation_of_schema H.t_jsonschema )
-          | Header.Optional (_, name, (module H)) ->
+          | Header.Optional { name; codec = (module H); _ } ->
             ( name
             , false
             , contract_schema H.t_jsonschema
@@ -1891,7 +2015,11 @@ module Make (B : Backend.S) = struct
         ; kind = `Header
         ; required
         ; schema
-        ; query_encoding = None
+        ; parameter_encoding =
+            (if Header.json header then
+               Some `Json
+             else
+               None)
         ; metadata
         }
         :: path_params rest
@@ -2570,21 +2698,33 @@ module Make (B : Backend.S) = struct
     let query_fields name encoding wire =
       let field = encode name ^ "=" in
       let occurrence value = field ^ encode value in
+      let csv values =
+        if List.exists values ~f:(fun value -> String.mem value ',') then
+          Error (Invalid_query_collection name)
+        else
+          Ok [ field ^ (List.map values ~f:encode |> String.concat ~sep:",") ]
+      in
       match encoding, wire with
       | _, Absent -> Ok []
-      | None, Scalar value -> Ok [ occurrence value ]
+      | (None | Some `Json), Scalar value -> Ok [ occurrence value ]
       | Some `Repeated, Collection (_ :: _ as values) ->
         Ok (List.map values ~f:occurrence)
-      | Some `Csv, Collection (_ :: _ as values)
-        when not (List.exists values ~f:(fun value -> String.mem value ',')) ->
-        Ok [ field ^ (List.map values ~f:encode |> String.concat ~sep:",") ]
+      | Some `Csv, Collection (_ :: _ as values) -> csv values
+      | Some (`Object `Form), Fields (_ :: _ as fields) -> csv (field_parts fields)
+      | Some (`Object encoding), Fields (_ :: _ as fields) ->
+        let members = Contract.query_members name encoding in
+        List.map fields ~f:(fun (key, value) ->
+          match List.Assoc.find members key ~equal:String.equal with
+          | None -> Error (Invalid_query_collection name)
+          | Some wire -> Ok (encode wire ^ "=" ^ encode value))
+        |> Result.all
       | _ -> Error (Invalid_query_collection name)
     ;;
 
     let query_values name codec value =
       match encode_query codec with
       | None -> Error (Missing_encoder name)
-      | Some encode -> query_fields name (query_encoding codec) (encode value)
+      | Some encode -> query_fields name (parameter_encoding codec) (encode value)
     ;;
 
     let render_target segments query =

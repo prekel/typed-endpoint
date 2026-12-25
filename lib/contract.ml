@@ -182,17 +182,31 @@ type param_kind =
   | `Header
   ]
 
-type query_encoding =
+type query_object_encoding =
+  [ `Form
+  | `Exploded of string list
+  | `Deep_object of string list
+  ]
+
+type parameter_encoding =
   [ `Csv
   | `Repeated
+  | `Json
+  | `Object of query_object_encoding
   ]
+
+let query_members name = function
+  | `Form -> []
+  | `Exploded keys -> List.map keys ~f:(fun key -> key, key)
+  | `Deep_object keys -> List.map keys ~f:(fun key -> key, name ^ "[" ^ key ^ "]")
+;;
 
 type param =
   { name : string
   ; kind : param_kind
   ; required : bool
   ; schema : Schema.t
-  ; query_encoding : query_encoding option
+  ; parameter_encoding : parameter_encoding option
   ; metadata : Documentation.t
   }
 
@@ -220,6 +234,7 @@ type response_content =
 
 type response_header =
   { name : string
+  ; json : bool
   ; required : bool
   ; schema : Schema.t
   ; metadata : Documentation.t
@@ -611,6 +626,7 @@ let duplicate_statuses statuses =
 
 let duplicate_parameters params =
   let seen = Hash_set.create (module String) in
+  let query_keys = Hash_set.create (module String) in
   List.filter params ~f:(fun param ->
     let kind, name =
       match param.kind with
@@ -619,11 +635,16 @@ let duplicate_parameters params =
       | `Header -> "header", String.lowercase param.name
     in
     let key = kind ^ "\000" ^ name in
-    if Hash_set.mem seen key then
-      true
-    else (
-      Hash_set.add seen key;
-      false))
+    let duplicate = Result.is_error (Hash_set.strict_add seen key) in
+    let names =
+      match param.kind, param.parameter_encoding with
+      | `Query, Some (`Object ((`Exploded _ | `Deep_object _) as encoding)) ->
+        List.map (query_members name encoding) ~f:snd
+      | `Query, _ -> [ name ]
+      | _ -> []
+    in
+    List.fold names ~init:duplicate ~f:(fun duplicate name ->
+      Result.is_error (Hash_set.strict_add query_keys name) || duplicate))
 ;;
 
 let route_shape path =
@@ -829,6 +850,7 @@ let valid_authorization_url value =
 
 let response_header_equal left right =
   String.Caseless.equal left.name right.name
+  && Bool.equal left.json right.json
   && Bool.equal left.required right.required
   && Schema.equal left.schema right.schema
   && Poly.equal left.metadata right.metadata
@@ -1178,7 +1200,7 @@ let compile (groups : group list) : (Compiled.t, Compile_error.t list) Result.t 
                     (Compile_error.Reserved_request_header
                        { meth = route.meth; path; name = parameter.name })
                 | `Query
-                  when Option.is_none parameter.query_encoding
+                  when Option.is_none parameter.parameter_encoding
                        && array_schema parameter.schema ->
                   add_error
                     (Compile_error.Array_query_requires_codec

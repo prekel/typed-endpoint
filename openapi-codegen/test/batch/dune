@@ -1,0 +1,6 @@
+(rule
+ (alias runtest)
+ (package typed-endpoint-openapi)
+ (enabled_if %{lib-available:typed-endpoint-openapi})
+ (action
+  (run bash %{dep:batch.sh} %{bin:typed-endpoint-openapi})))

@@ -69,6 +69,12 @@ let pp_declaration fmt (n : node) =
   | Nullable item -> pp fmt "%a option" pp_type item
   | Enum values ->
     pp_list ~sep:"@," (fun fmt (_, name) -> pp fmt "| %s" name) fmt (constructors values)
+  | Union branches ->
+    pp_list
+      ~sep:"@,"
+      (fun fmt (i, n) -> pp fmt "| Case_%d of %a" i pp_type n)
+      fmt
+      (List.mapi branches ~f:(fun i n -> i + 1, n))
   | One_of (_, cases) ->
     pp_list
       ~sep:"@,"
@@ -118,6 +124,23 @@ let pp_codec_definition fmt (n : node) =
       fmt
       cases;
     pp fmt ")@]@,}"
+  | Union branches ->
+    let indexed = List.mapi branches ~f:(fun i n -> i + 1, n) in
+    pp fmt "@[<v 2>{ Support.decode = (fun json ->@,";
+    List.iter indexed ~f:(fun (i, n) ->
+      pp
+        fmt
+        "match %a.decode json with@,| Ok x -> Ok (Case_%d x)@,| Error _ ->@,"
+        pp_codec
+        n
+        i);
+    pp fmt "Error \"no matching union branch\");@,encode = (function@,";
+    pp_list
+      ~sep:"@,"
+      (fun fmt (i, n) -> pp fmt "| Case_%d x -> %a.encode x" i pp_codec n)
+      fmt
+      indexed;
+    pp fmt ")@]@,}"
   | One_of (disc, cases) ->
     let constructors = constructors (List.map cases ~f:fst) in
     pp fmt "@[<v 2>{ Support.decode = (fun json ->@,";
@@ -143,6 +166,27 @@ let pp_codec_definition fmt (n : node) =
       constructors;
     pp fmt ")@]@,}"
   | Object (props, extra) ->
+    let allowed = property_names n.schema in
+    let patterns = dictionary_patterns n.schema in
+    let excluded = hidden_properties ~response:n.response n.source_schema in
+    if
+      Option.is_some patterns
+      || Option.is_some allowed
+      || (Option.is_some extra && not (List.is_empty excluded))
+    then (
+      pp fmt "Support.restrict_keys ";
+      Option.iter patterns ~f:(fun (_, patterns) ->
+        let pattern fmt (kind, literal) =
+          match kind with
+          | `Equal -> pp fmt "String.equal key %S" literal
+          | `Prefix -> pp fmt "String.is_prefix key ~prefix:%S" literal
+          | `Suffix -> pp fmt "String.is_suffix key ~suffix:%S" literal
+          | `Contains -> pp fmt "String.is_substring key ~substring:%S" literal
+        in
+        pp fmt "~matches:(fun key -> %a) " (pp_list ~sep:" || " pattern) patterns);
+      Option.iter allowed ~f:(fun keys -> pp fmt "~allowed:%a " pp_strings keys);
+      if not (List.is_empty excluded) then
+        pp fmt "~excluded:%a " pp_strings excluded);
     pp fmt "@[<v 2>{ Support.decode = (fun json ->@,";
     pp fmt "let open Result.Let_syntax in@,";
     pp fmt "let%%bind fields = Support.object_fields json in@,";
@@ -236,6 +280,7 @@ let plain_scalar (n : node) =
     same n.schema (`Assoc [ "type", `String kind ])
   | Object (props, None) ->
     List.for_all props ~f:(fun p -> p.required)
+    && (not (Resolver.has_mapping n.schema))
     && (not (List.is_empty props))
     && List.for_all (fields n.schema) ~f:(fun (key, _) ->
       List.mem
@@ -245,7 +290,7 @@ let plain_scalar (n : node) =
   | _ -> false
 ;;
 
-let pp_dto_ml normalize fmt (n : node) =
+let pp_dto_ml fmt (n : node) =
   pp_module ~signature:false fmt n.name (fun fmt ->
     let simple = plain_scalar n in
     pp fmt "@[<v>type t = %a" pp_declaration n;
@@ -268,7 +313,8 @@ let pp_dto_ml normalize fmt (n : node) =
       pp
         fmt
         "  Typed_endpoint.Json_schema.Unsafe.of_yojson (Yojson.Safe.from_string %S)@,@,"
-        (Yojson.Safe.to_string (canonical (normalize n.schema)));
+        (Yojson.Safe.to_string
+           (canonical (Resolver.exported_schema ~name:n.name n.schema)));
       pp
         fmt
         "let t_jsonschema = Typed_endpoint.Json_schema.with_openapi ~schema_name:%S contract_schema@,@,"
@@ -354,19 +400,25 @@ let pp_described_schema description fmt n =
 let pp_parameter_codec (p : parameter) fmt n =
   let string =
     match n.kind with
-    | String | Enum _ -> true
+    | String | Enum _ | Nullable { kind = String | Enum _; _ } -> true
     | _ -> false
+  in
+  let decoder =
+    match n.kind with
+    | Nullable _ -> "nullable_scalar"
+    | _ -> "scalar"
   in
   let header = String.equal p.location "header" in
   pp
     fmt
-    "@[<hov 2>%s.v ~schema:%a@ ~of_string:(Support.scalar Dto.%a ~string:%b)"
+    "@[<hov 2>%s.v ~schema:%a@ ~of_string:(Support.%s Dto.%a ~string:%b)"
     (if header then
        "Header"
      else
        "Parameter")
     (pp_described_schema p.description)
     n
+    decoder
     pp_codec
     n
     string;
@@ -375,17 +427,34 @@ let pp_parameter_codec (p : parameter) fmt n =
   pp fmt " ()@]"
 ;;
 
+let pp_json_payload fmt (p : parameter) =
+  match p.description with
+  | None -> pp fmt "(module Dto.%s)" p.node.name
+  | Some _ ->
+    pp
+      fmt
+      "@[<hov 2>(module struct@ include Dto.%s@ let t_jsonschema = %a@ end)@]"
+      p.node.name
+      (pp_described_schema p.description)
+      p.node
+;;
+
+let pp_single_arg fmt (p : parameter) =
+  match p.encoding with
+  | `Json -> pp fmt "json_arg %S %a" p.wire pp_json_payload p
+  | _ -> pp fmt "arg %S (%a)" p.wire (pp_parameter_codec p) p.node
+;;
+
 let pp_header fmt (p : parameter) =
-  pp
-    fmt
-    "@[<hov 2>Header.%s %S (%a)@]"
-    (if p.required then
-       "required"
-     else
-       "optional")
-    p.wire
-    (pp_parameter_codec p)
-    p.node
+  let mode =
+    if p.required then
+      "required"
+    else
+      "optional"
+  in
+  match p.encoding with
+  | `Json -> pp fmt "@[<hov 2>Header.%s_json %S %a@]" mode p.wire pp_json_payload p
+  | _ -> pp fmt "@[<hov 2>Header.%s %S (%a)@]" mode p.wire (pp_parameter_codec p) p.node
 ;;
 
 let pp_response_spec fmt r =
@@ -462,9 +531,9 @@ let pp_decode_policy fmt o =
         (pp_payload o response value)
         ())
     else
-      pp fmt "Decode_error_response.case ~response:(Response.empty ()) ~map:(fun _ -> ())"
+      pp fmt "Decode_error_response.default_case"
   in
-  if not (List.is_empty o.errors) then (
+  if Option.is_some o.body || not (List.is_empty o.params) then (
     pp fmt "@[<hov 2>@ ~decode_error:(Decode_error_response.by_status@ ";
     pp
       fmt
@@ -477,6 +546,33 @@ let pp_decode_policy fmt o =
       415)
 ;;
 
+let pp_query_object fmt (p : parameter) props extra mode =
+  let encoding fmt = function
+    | `Form -> pp fmt "`Form"
+    | `Exploded keys -> pp fmt "(`Exploded %a)" pp_strings keys
+    | `Deep_object keys -> pp fmt "(`Deep_object %a)" pp_strings keys
+  in
+  let value_type (n : node) =
+    match n.kind with
+    | Integer | Number | Bool -> "`Json"
+    | _ -> "`String"
+  in
+  let field fmt (prop : property) = pp fmt "(%S, %s)" prop.wire (value_type prop.node) in
+  pp
+    fmt
+    "@[<hov 2>query_arg %S (Query.object_ ~encoding:%a@ ~schema:%a@ ~of_fields:(Support.query_object Dto.%a@ ~fields:[%a]@ ~additional:%s) ())@]"
+    p.wire
+    encoding
+    mode
+    (pp_described_schema p.description)
+    p.node
+    pp_codec
+    p.node
+    (pp_list ~sep:";@ " field)
+    props
+    (Option.value_map extra ~default:"`String" ~f:value_type)
+;;
+
 let pp_query fmt (p : parameter) =
   pp
     fmt
@@ -485,13 +581,16 @@ let pp_query fmt (p : parameter) =
        "/!"
      else
        "/?");
-  match p.node.kind with
-  | Array item ->
+  match p.encoding, p.node.kind with
+  | (`Json | `Scalar), _ -> pp_single_arg fmt p
+  | ((`Form | `Exploded _ | `Deep_object _) as mode), Object (props, extra) ->
+    pp_query_object fmt p props extra mode
+  | `Array explode, Array item ->
     pp
       fmt
       "@[<hov 2>query_arg %S (Query.v ~encoding:`%s@ ~schema:%a@ "
       p.wire
-      (if p.explode then
+      (if explode then
          "Repeated"
        else
          "Csv")
@@ -502,7 +601,7 @@ let pp_query fmt (p : parameter) =
       "~of_values:(fun values ->@ let module P = (val (%a)) in@ Result.all (List.map values ~f:P.of_string)) ())@]"
       (pp_parameter_codec p)
       item
-  | _ -> pp fmt "arg %S (%a)" p.wire (pp_parameter_codec p) p.node
+  | _ -> fail "#" "parameter" "inconsistent query encoding"
 ;;
 
 let pp_handler_request fmt o =
@@ -574,7 +673,7 @@ let pp_route fmt o =
     if String.is_prefix segment ~prefix:"{" then (
       let wire = String.sub segment ~pos:1 ~len:(String.length segment - 2) in
       let p = List.find_exn path_params ~f:(fun p -> String.equal p.wire wire) in
-      pp fmt " /: arg %S (%a)" p.wire (pp_parameter_codec p) p.node)
+      pp fmt " /: %a" pp_single_arg p)
     else
       pp fmt " / %S" segment);
   List.iter query ~f:(pp_query fmt);
@@ -724,57 +823,7 @@ let pp_server ~signature root operations fmt () =
   pp fmt "@]@,end@]"
 ;;
 
-let normalize nodes =
-  let rec schema json =
-    match json with
-    | `Bool _ -> json
-    | _ ->
-      `Assoc
-        (List.map (fields json) ~f:(fun (key, value) ->
-           let value =
-             if String.equal key "properties" then
-               `Assoc
-                 (List.map (fields value) ~f:(fun (name, value) -> name, schema value))
-             else if List.mem [ "allOf"; "oneOf"; "anyOf" ] key ~equal:String.equal then
-               `List (List.map (list value) ~f:schema)
-             else if List.mem [ "items"; "additionalProperties" ] key ~equal:String.equal
-             then
-               schema value
-             else if String.equal key "discriminator" then
-               `Assoc
-                 (List.map (fields value) ~f:(fun (key, value) ->
-                    let value =
-                      if String.equal key "mapping" then
-                        `Assoc
-                          (List.map (fields value) ~f:(fun (tag, target) ->
-                             let id = string "#/discriminator" target in
-                             match Hashtbl.find nodes id with
-                             | Some (n : node) ->
-                               ( tag
-                               , `String
-                                   (Stdlib.Printf.sprintf
-                                      "#/components/schemas/%s"
-                                      (escape n.name)) )
-                             | None ->
-                               fail
-                                 "#/discriminator"
-                                 "mapping"
-                                 (Stdlib.Printf.sprintf
-                                    "unknown discriminator target %s"
-                                    id)))
-                      else
-                        value
-                    in
-                    key, value))
-             else
-               value
-           in
-           key, value))
-  in
-  schema
-;;
-
-let emit root nodes ordered operations =
+let emit root ordered operations =
   let file path print value : Generated_file.t =
     let contents =
       Stdlib.Format.asprintf
@@ -789,7 +838,7 @@ let emit root nodes ordered operations =
   in
   [ file "support.ml" pp_text Support_source.ml
   ; file "support.mli" pp_text Support_source.mli
-  ; file "dto.ml" (pp_list ~sep:"@,@," (pp_dto_ml (normalize nodes))) ordered
+  ; file "dto.ml" (pp_list ~sep:"@,@," pp_dto_ml) ordered
   ; file "dto.mli" (pp_list ~sep:"@,@," pp_dto_mli) ordered
   ; file "operations.ml" (pp_list ~sep:"@,@," (pp_operation ~signature:false)) operations
   ; file "operations.mli" (pp_list ~sep:"@,@," (pp_operation ~signature:true)) operations

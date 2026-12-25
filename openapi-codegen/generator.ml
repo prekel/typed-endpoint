@@ -1,7 +1,128 @@
 open! Base
 open Model
 
-let generate_sources ?(config = Config.default) sources =
+let scalar (n : node) =
+  match n.kind with
+  | String | Integer | Number | Bool | Enum _ -> true
+  | _ -> false
+;;
+
+let parameter_encoding ~config ~warn p json location (node : node) =
+  let query = String.equal location "query" in
+  let style =
+    str
+      json
+      "style"
+      (if query then
+         "form"
+       else
+         "simple")
+  in
+  let explode = boolean json "explode" true in
+  match node.kind with
+  | Object _ when query && Poly.equal config.Config.object_query `Json ->
+    warn
+      p
+      "serialization"
+      "object_query=json changes the parameter to application/json content";
+    `Json
+  | Object (props, extra) when query ->
+    let valid (n : node) =
+      match n.kind with
+      | Any -> true
+      | _ -> scalar n
+    in
+    if
+      not
+        (List.for_all props ~f:(fun prop -> valid prop.node)
+         && Option.for_all extra ~f:valid)
+    then
+      fail p "parameter" "object query fields must be scalar or use JSON content";
+    let keys () =
+      let names = List.map props ~f:(fun prop -> prop.wire) in
+      match property_names node.schema, extra with
+      | Some (_ :: _ as keys), _ -> keys
+      | None, (None | Some { kind = Any; _ }) when not (List.is_empty names) -> names
+      | _ ->
+        fail p "parameter" "exploded query objects require a finite nonempty set of keys"
+    in
+    (match style, explode with
+     | "form", false -> `Form
+     | "form", true -> `Exploded (keys ())
+     | "deepObject", true -> `Deep_object (keys ())
+     | _ -> fail p "parameter" "expected form or exploded deepObject")
+  | _ ->
+    if query && not (String.equal style "form") then
+      fail
+        p
+        "parameter"
+        "scalar and array queries require style=form; objects also support deepObject with explode=true";
+    if not (query || String.equal style "simple") then
+      fail
+        p
+        "parameter"
+        (Stdlib.Printf.sprintf "only simple %s serialization is supported" location);
+    (match node.kind with
+     | Array item when query && scalar item -> `Array explode
+     | Nullable item when query && scalar item ->
+       (match config.nullable_query with
+        | `Reject ->
+          fail
+            p
+            "parameter"
+            "nullable scalar query requires JSON content or nullable_query=literal_null"
+        | `Literal_null ->
+          (match item.kind with
+           | Enum values when List.mem values "null" ~equal:String.equal ->
+             fail
+               p
+               "parameter"
+               "literal null collides with an enum value; use JSON content"
+           | String ->
+             warn p "serialization" "literal null is reserved for the null value"
+           | _ -> ());
+          `Scalar)
+     | _ when scalar node -> `Scalar
+     | _ -> fail p "parameter" "unsupported parameter representation")
+;;
+
+let check_query_keys p params =
+  let keys =
+    List.concat_map params ~f:(fun (param : parameter) ->
+      if not (String.equal param.location "query") then
+        []
+      else (
+        match
+          param.encoding
+        with
+        | `Exploded keys -> keys
+        | `Deep_object keys ->
+          List.map keys ~f:(fun key -> Stdlib.Printf.sprintf "%s[%s]" param.wire key)
+        | _ -> [ param.wire ]))
+  in
+  if List.contains_dup keys ~compare:String.compare then
+    fail p "parameter" "overlapping query parameter keys"
+;;
+
+let run ~collect ?(config = Config.default) ?(on_warning = ignore) sources =
+  let diagnostics = ref [] in
+  let record (e : Diagnostic.t) =
+    if collect then
+      diagnostics := e :: !diagnostics
+    else
+      raise (Invalid e)
+  in
+  let errors () =
+    (* A shared path parameter can fail in several operations. *)
+    let compare =
+      Comparable.lexicographic
+        [ (fun (a : Diagnostic.t) b -> String.compare a.path b.path)
+        ; (fun a b -> String.compare a.code b.code)
+        ; (fun a b -> String.compare a.message b.message)
+        ]
+    in
+    Error (List.stable_dedup (List.rev !diagnostics) ~compare)
+  in
   try
     if List.is_empty sources then
       fail "#/sources" "source" "at least one source is required";
@@ -35,26 +156,56 @@ let generate_sources ?(config = Config.default) sources =
         else
           scope ^ String.drop_prefix p 1
       in
+      let warn path code message =
+        on_warning { Diagnostic.path = qualify path; code; message }
+      in
+      let report path code message =
+        if collect then
+          record { Diagnostic.path = qualify path; code; message }
+        else
+          fail path code message
+      in
+      (* Partial results let validation visit independent siblings. A graph
+         with diagnostics must never reach the emitter. *)
+      let recover ~default f =
+        try f () with
+        | Invalid_children -> default
+        | Invalid e when collect ->
+          report e.path e.code e.message;
+          default
+      in
+      let filter_valid xs ~f =
+        List.filter_map xs ~f:(fun x -> recover ~default:None (fun () -> f x))
+      in
+      let map_valid xs ~f = filter_valid xs ~f:(fun x -> Some (f x)) in
       try
-        let modern =
-          match str root "openapi" "" with
-          | "3.0.3" -> false
-          | "3.2.1" -> true
-          | _ -> fail "#/openapi" "version" "expected OpenAPI 3.0.3 or 3.2.1"
-        in
+        let declared = str root "openapi" "" in
+        let version = Version.of_string declared in
+        let baseline = Version.baseline version in
+        if not (String.equal declared baseline) then
+          on_warning
+            { Diagnostic.path = qualify "#/openapi"
+            ; code = "version"
+            ; message =
+                Stdlib.Printf.sprintf
+                  "OpenAPI %s: using OpenAPI %s rules"
+                  declared
+                  baseline
+            };
+        let modern = Version.modern version in
         Option.iter (get root "jsonSchemaDialect") ~f:(fun value ->
-          if not modern then
-            fail "#/jsonSchemaDialect" "dialect" "requires OpenAPI 3.2.1";
-          dialect "#/jsonSchemaDialect" value);
+          recover ~default:() (fun () ->
+            Version.dialect version "#/jsonSchemaDialect" value));
         if
           not
             (List.is_empty
                (fields (Option.value (get root "webhooks") ~default:(`Assoc []))))
         then
-          fail "#/webhooks" "unsupported" "webhook generation is not supported";
+          report "#/webhooks" "unsupported" "webhook generation is not supported";
         Option.iter source.group ~f:(fun group ->
           if String.is_empty group then
-            fail "#/group" "group" "group name must not be empty");
+            report "#/group" "group" "group name must not be empty");
+        let resolver = Resolver.create ~root ~config ~modern ~warn in
         let fallback p base =
           match parts p (String.drop_prefix p 1) with
           | "paths" :: path :: meth :: rest ->
@@ -75,41 +226,124 @@ let generate_sources ?(config = Config.default) sources =
                 "response" :: status :: xs
               | _ -> [ base ]
             in
-            String.concat
-              ~sep:"_"
-              ((meth :: route)
-               @ List.filter context ~f:(fun x ->
-                 not (List.mem [ "properties"; "schema" ] x ~equal:String.equal)))
+            let op =
+              let pointer = child "#/paths" path in
+              let item =
+                Option.value
+                  (select root (String.drop_prefix pointer 1))
+                  ~default:(`Assoc [])
+              in
+              Option.value
+                (get (Resolver.object_ resolver pointer item) meth)
+                ~default:(`Assoc [])
+            in
+            let prefix =
+              match config.fallback with
+              | `Path -> meth :: route
+              | `Operation_id ->
+                [ str op "operationId" (String.concat ~sep:"_" (meth :: route)) ]
+              | `Tag ->
+                (match get op "tags" with
+                 | Some (`List (`String tag :: _)) -> [ tag; meth ]
+                 | _ -> meth :: route)
+            in
+            let prefix = String.concat ~sep:"_" prefix in
+            let context =
+              List.filter context ~f:(fun x ->
+                not (List.mem [ "properties"; "schema" ] x ~equal:String.equal))
+            in
+            if
+              String.is_prefix
+                (String.lowercase base)
+                ~prefix:(String.lowercase (prefix ^ "_"))
+            then
+              base
+            else
+              String.concat ~sep:"_" (prefix :: context)
           | _ -> base
         in
-        let rec parse p base json =
+        let rec parse ~response p base json =
+          let origin = Resolver.origin resolver p in
           let id =
-            Option.value (extract config.schema_identity p json) ~default:(qualify p)
+            Option.value
+              (extract config.schema_identity p json)
+              ~default:(qualify (Option.value origin ~default:p))
+          in
+          let selected_name =
+            try extract config.type_name p json with
+            | Invalid e when Poly.equal config.invalid_name `Fallback ->
+              warn p "naming" (e.message ^ "; using fallback name");
+              None
+          in
+          let name =
+            match selected_name, origin with
+            | Some name, _ -> name
+            | None, Some target -> List.last_exn (parts p (String.drop_prefix target 1))
+            | None, None -> fallback p base
           in
           let base =
             module_name
-              (Option.value (extract config.type_name p json) ~default:(fallback p base))
+              (Option.value
+                 (List.Assoc.find config.renames name ~equal:String.equal)
+                 ~default:name)
           in
-          let schema = json_schema (clean ~modern config p json) in
-          match Hashtbl.find nodes id with
-          | Some n ->
-            if not (same n.schema schema) then
+          let source_schema = json_schema (clean ~version ~report config p json) in
+          let declared_schema, directional = project ~response source_schema in
+          let pattern_value =
+            match
+              get source_schema "patternProperties", dictionary_patterns source_schema
+            with
+            | None, _ | Some (`Assoc []), _ -> None
+            | Some (`Assoc _), Some (value, _) -> Some value
+            | Some (`Assoc _), None ->
+              let path = child p "patternProperties" in
+              (match config.schema_constraints with
+               | `Strict ->
+                 fail
+                   path
+                   "patternProperties"
+                   "expected a closed homogeneous dictionary with literal key patterns"
+               | `Warn ->
+                 warn
+                   path
+                   "constraint"
+                   "patternProperties is retained in OpenAPI; additional values are decoded as JSON without key or value checks";
+                 Some (`Assoc []))
+            | _ -> fail (child p "patternProperties") "schema" "expected a pattern map"
+          in
+          let key = schema_key ~response id in
+          let other = schema_key ~response:(not response) id in
+          let check_identity (n : node) =
+            if not (same n.source_schema source_schema) then
               fail
                 p
                 "identity"
-                (Stdlib.Printf.sprintf "incompatible definitions for %s" id);
+                (Stdlib.Printf.sprintf "incompatible definitions for %s" id)
+          in
+          match Hashtbl.find nodes key with
+          | Some n ->
+            check_identity n;
             n
           | None ->
-            let declared_schema = schema in
-            let schema =
-              if modern then (
-                match
-                  json
-                with
-                | `Bool true -> `Assoc []
-                | _ -> json)
+            Option.iter (Hashtbl.find nodes other) ~f:check_identity;
+            let base =
+              if not directional then
+                base
+              else if response then
+                base ^ "_response"
               else
-                json
+                base ^ "_request"
+            in
+            let parse = parse ~response in
+            let schema =
+              match json with
+              | `Assoc fs ->
+                `Assoc
+                  (List.filter fs ~f:(fun (key, _) ->
+                     not
+                       (List.mem [ "if"; "then"; "else"; "not" ] key ~equal:String.equal)))
+              | `Bool true when modern -> `Assoc []
+              | _ -> json
             in
             let schema =
               if modern then (
@@ -168,9 +402,25 @@ let generate_sources ?(config = Config.default) sources =
             in
             let enum_null =
               match get schema "enum" with
-              | Some (`List xs) -> List.mem xs `Null ~equal:Yojson.Safe.equal
+              | Some (`List xs) ->
+                if
+                  List.exists xs ~f:(function
+                    | `String _ | `Null -> false
+                    | _ -> true)
+                then
+                  fail
+                    (child p "enum")
+                    "enum"
+                    {|expected a nonempty string enum; for nullable strings use type ["string","null"] and enum ["a","b",null]|};
+                List.mem xs `Null ~equal:Yojson.Safe.equal
               | _ -> true
             in
+            if modern && List.mem type_names "null" ~equal:String.equal && not enum_null
+            then
+              warn
+                (child p "enum")
+                "enum"
+                {|enum excludes null; include null explicitly, for example ["a","b",null]|};
             if modern then (
               let allowed_type value =
                 List.is_empty type_names || List.mem type_names value ~equal:String.equal
@@ -191,13 +441,6 @@ let generate_sources ?(config = Config.default) sources =
               | Some (`List [ `Null ]) when not (allowed_type "null") ->
                 fail p "enum" "null enum conflicts with type"
               | _ -> ());
-            (* The input is finite and dereferenced; recursive references are rejected. *)
-            List.iter [ "readOnly"; "writeOnly" ] ~f:(fun k ->
-              if boolean schema k false then
-                fail
-                  (child p k)
-                  "unsupported"
-                  (Stdlib.Printf.sprintf "%s projections are not supported" k));
             let nested key suffix value =
               parse (child p key) (Stdlib.Printf.sprintf "%s_%s" base suffix) value
             in
@@ -255,6 +498,50 @@ let generate_sources ?(config = Config.default) sources =
                   Option.is_some (get schema key))
               then
                 fail p "composition" "unsupported null-only composition");
+            let close =
+              match get schema "unevaluatedProperties", get schema "allOf" with
+              | None, _ -> false
+              | Some (`Bool false), Some (`List _) -> true
+              | _ ->
+                fail
+                  (child p "unevaluatedProperties")
+                  "schema"
+                  "only false on object allOf is supported"
+            in
+            let union key branches =
+              if
+                List.exists
+                  [ "type"
+                  ; "allOf"
+                  ; "properties"
+                  ; "patternProperties"
+                  ; "propertyNames"
+                  ; "required"
+                  ; "enum"
+                  ; "const"
+                  ; "additionalProperties"
+                  ; "items"
+                  ; "discriminator"
+                  ; (if String.equal key "oneOf" then
+                       "anyOf"
+                     else
+                       "oneOf")
+                  ]
+                  ~f:(fun k -> Option.is_some (get schema k))
+              then
+                fail p "composition" "unsupported composition";
+              let nodes =
+                map_children
+                  ~report
+                  (List.mapi branches ~f:(fun i b -> i, b))
+                  ~f:(fun (i, b) ->
+                    parse
+                      (child (child p key) (Int.to_string i))
+                      (Stdlib.Printf.sprintf "%s_case_%d" base i)
+                      b)
+              in
+              Composition.union p key nodes
+            in
             let kind =
               if
                 modern
@@ -264,6 +551,31 @@ let generate_sources ?(config = Config.default) sources =
                          (`List [ `Null ]))
               then
                 Null
+              else if Option.is_some (get schema "anyOf") then (
+                match
+                  ( (if modern then (
+                       try
+                         Some (nullable_any_of p ~source_schema schema)
+                       with
+                       | Invalid _ -> None)
+                     else
+                       None)
+                  , config.unions
+                  , get schema "anyOf" )
+                with
+                | None, `Variants, Some (`List branches) -> union "anyOf" branches
+                | None, _, _ -> fail p "composition" "unsupported composition"
+                | Some (index, branch), _, _ ->
+                  let value =
+                    parse
+                      (child (child p "anyOf") index)
+                      (Stdlib.Printf.sprintf "%s_value" base)
+                      branch
+                  in
+                  (match value.kind with
+                   | Null | Nullable _ | Any ->
+                     fail p "composition" "expected a non-null value branch"
+                   | _ -> Nullable value))
               else if nullable then
                 Nullable
                   (parse
@@ -274,7 +586,26 @@ let generate_sources ?(config = Config.default) sources =
                 match
                   get schema "oneOf"
                 with
+                | Some (`List branches)
+                  when Option.is_none (get schema "discriminator")
+                       && Poly.equal config.unions `Variants -> union "oneOf" branches
                 | Some (`List branches) ->
+                  if not (String.equal (str plain "type" "object") "object") then
+                    fail p "oneOf" "discriminated union requires an object type";
+                  if
+                    List.exists
+                      [ "allOf"
+                      ; "patternProperties"
+                      ; "properties"
+                      ; "propertyNames"
+                      ; "required"
+                      ; "additionalProperties"
+                      ; "enum"
+                      ; "const"
+                      ]
+                      ~f:(fun k -> Option.is_some (get schema k))
+                  then
+                    fail p "composition" "unsupported constraints alongside oneOf";
                   let disc =
                     match get schema "discriminator" with
                     | Some d -> str d "propertyName" ""
@@ -318,6 +649,20 @@ let generate_sources ?(config = Config.default) sources =
                     || List.contains_dup (List.map cases ~f:fst) ~compare:String.compare
                   then
                     fail p "oneOf" "discriminator tags must be distinct";
+                  Option.iter
+                    (Option.bind (get schema "discriminator") ~f:(fun d ->
+                       get d "mapping"))
+                    ~f:(fun mapping ->
+                      List.iter (fields mapping) ~f:(fun (tag, index) ->
+                        match index with
+                        | `Int i
+                          when Option.exists (List.nth cases i) ~f:(fun (expected, _) ->
+                                 String.equal expected tag) -> ()
+                        | _ ->
+                          fail
+                            (child (child (child p "discriminator") "mapping") tag)
+                            "mapping"
+                            "target does not match discriminator tag"));
                   One_of (disc, cases)
                 | Some _ -> fail p "oneOf" "expected branch array"
                 | None ->
@@ -336,92 +681,7 @@ let generate_sources ?(config = Config.default) sources =
                     match get schema "allOf" with
                     | None -> schema
                     | Some (`List branches) ->
-                      let own =
-                        `Assoc
-                          (List.filter (fields schema) ~f:(fun (k, _) ->
-                             not
-                               (List.mem
-                                  ("allOf" :: metadata_keys config)
-                                  k
-                                  ~equal:String.equal)))
-                      in
-                      let branches =
-                        if List.is_empty (fields own) then
-                          branches
-                        else
-                          own :: branches
-                      in
-                      if
-                        not
-                          (List.exists branches ~f:(fun branch ->
-                             String.equal (str branch "type" "") "object"
-                             || Option.is_some (get branch "properties")))
-                      then
-                        fail p "allOf" "allOf requires object branches";
-                      let merged =
-                        List.concat_map branches ~f:(fun x ->
-                          fields (Option.value (get x "properties") ~default:(`Assoc [])))
-                      in
-                      let names =
-                        List.dedup_and_sort
-                          (List.map merged ~f:fst)
-                          ~compare:String.compare
-                      in
-                      List.iter branches ~f:(fun b ->
-                        if
-                          (not (String.equal (str b "type" "object") "object"))
-                          || List.exists
-                               [ "allOf"; "oneOf"; "anyOf"; "not"; "enum"; "items" ]
-                               ~f:(fun key -> Option.is_some (get b key))
-                        then
-                          fail p "allOf" "only flat object allOf is supported";
-                        if
-                          (not (boolean b "additionalProperties" true))
-                          && List.exists names ~f:(fun n ->
-                            not
-                              (List.Assoc.mem
-                                 (fields
-                                    (Option.value
-                                       (get b "properties")
-                                       ~default:(`Assoc [])))
-                                 n
-                                 ~equal:String.equal))
-                        then
-                          fail
-                            p
-                            "allOf"
-                            "closed branches forbid properties from other branches");
-                      let props =
-                        List.map names ~f:(fun name ->
-                          let defs =
-                            List.filter_map merged ~f:(fun (k, v) ->
-                              if String.equal k name then
-                                Some v
-                              else
-                                None)
-                          in
-                          let first = List.hd_exn defs in
-                          if not (List.for_all defs ~f:(same first)) then
-                            fail
-                              p
-                              "allOf"
-                              (Stdlib.Printf.sprintf "incompatible property %s" name);
-                          name, first)
-                      in
-                      let required =
-                        List.concat_map branches ~f:(fun b ->
-                          list (Option.value (get b "required") ~default:(`List [])))
-                        |> List.dedup_and_sort ~compare:Poly.compare
-                      in
-                      `Assoc
-                        [ "type", `String "object"
-                        ; "properties", `Assoc props
-                        ; "required", `List required
-                        ; ( "additionalProperties"
-                          , `Bool
-                              (List.for_all branches ~f:(fun b ->
-                                 boolean b "additionalProperties" true)) )
-                        ]
+                      Composition.all_of p ~close ~warn schema branches
                     | Some _ -> fail p "allOf" "expected branch array"
                   in
                   (match get schema "enum" with
@@ -434,13 +694,22 @@ let generate_sources ?(config = Config.default) sources =
                      if List.contains_dup xs ~compare:String.compare then
                        fail p "enum" "duplicate enum value";
                      Enum xs
-                   | Some _ -> fail p "enum" "only nonempty string enums are supported"
+                   | Some _ ->
+                     fail
+                       (child p "enum")
+                       "enum"
+                       {|expected a nonempty string enum; for nullable strings use type ["string","null"] and enum ["a","b",null]|}
                    | None ->
                      (match
                         str
                           schema
                           "type"
-                          (if Option.is_some (get schema "properties") then
+                          (if
+                             Option.is_some (get schema "properties")
+                             || Option.is_some (get schema "propertyNames")
+                             || Option.is_some (get schema "patternProperties")
+                             || Option.is_some (get schema "additionalProperties")
+                           then
                              "object"
                            else
                              "any")
@@ -457,19 +726,35 @@ let generate_sources ?(config = Config.default) sources =
                         in
                         Array (nested "items" "item" item)
                       | "object" ->
+                        let hidden = hidden_properties ~response source_schema in
+                        let visible name =
+                          not (List.mem hidden name ~equal:String.equal)
+                        in
                         let required =
                           List.map
                             (list
                                (Option.value (get schema "required") ~default:(`List [])))
                             ~f:(string p)
+                          |> List.filter ~f:visible
                         in
+                        Option.iter (property_names source_schema) ~f:(fun names ->
+                          if
+                            List.exists required ~f:(fun name ->
+                              not (List.mem names name ~equal:String.equal))
+                          then
+                            fail
+                              (child p "propertyNames")
+                              "propertyNames"
+                              "required property is excluded by key constraints");
                         let props =
-                          List.map
+                          map_children
+                            ~report
                             (sorted
                                (fields
                                   (Option.value
                                      (get schema "properties")
-                                     ~default:(`Assoc []))))
+                                     ~default:(`Assoc [])))
+                             |> List.filter ~f:(fun (wire, _) -> visible wire))
                             ~f:(fun (wire, value) ->
                               { wire
                               ; field = ident wire
@@ -507,13 +792,17 @@ let generate_sources ?(config = Config.default) sources =
                               "required"
                               (Stdlib.Printf.sprintf "unknown required property %s" name));
                         let extra =
-                          match get schema "additionalProperties" with
-                          | Some (`Bool false) -> None
-                          | Some (`Assoc _ as x) ->
-                            Some (nested "additionalProperties" "additional" x)
-                          | None | Some (`Bool true) ->
-                            Some (nested "additionalProperties" "additional" (`Assoc []))
-                          | _ -> fail p "object" "invalid additionalProperties"
+                          match pattern_value with
+                          | Some value -> Some (nested "patternProperties" "entry" value)
+                          | None ->
+                            (match get schema "additionalProperties" with
+                             | Some (`Bool false) -> None
+                             | Some (`Assoc _ as x) ->
+                               Some (nested "additionalProperties" "additional" x)
+                             | None | Some (`Bool true) ->
+                               Some
+                                 (nested "additionalProperties" "additional" (`Assoc []))
+                             | _ -> fail p "object" "invalid additionalProperties")
                         in
                         if
                           Option.is_some extra
@@ -533,6 +822,8 @@ let generate_sources ?(config = Config.default) sources =
                                        ; "title"
                                        ; "description"
                                        ; "examples"
+                                       ; "readOnly"
+                                       ; "writeOnly"
                                        ]
                                        k
                                        ~equal:String.equal))) -> Any
@@ -542,12 +833,27 @@ let generate_sources ?(config = Config.default) sources =
                           "type"
                           (Stdlib.Printf.sprintf "unsupported schema type %s" other))))
             in
-            let n = { id; base; name = base; schema = declared_schema; kind } in
-            Hashtbl.set nodes ~key:id ~data:n;
+            let n =
+              { id
+              ; base
+              ; name = base
+              ; schema = declared_schema
+              ; source_schema
+              ; response
+              ; kind
+              }
+            in
+            Hashtbl.set nodes ~key ~data:n;
+            if not directional then
+              Hashtbl.set nodes ~key:other ~data:n;
             ordered := n :: !ordered;
             n
         in
-        let parameter p json =
+        let parse ~response p base json =
+          let json = Resolver.schema resolver ~report p json in
+          parse ~response p base json
+        in
+        let parameter ~response p json =
           let wire = str json "name" ""
           and location = str json "in" "" in
           if not (List.mem [ "path"; "query"; "header" ] location ~equal:String.equal)
@@ -556,46 +862,48 @@ let generate_sources ?(config = Config.default) sources =
           let required = boolean json "required" false in
           if String.equal location "path" && not required then
             fail p "parameter" "path parameter must be required";
-          let value =
-            match get json "schema" with
-            | Some x -> x
-            | None -> fail p "parameter" "missing schema"
-          in
-          let node =
-            parse (child p "schema") (Stdlib.Printf.sprintf "%s_%s" location wire) value
-          in
-          let scalar n =
-            match n.kind with
-            | String | Integer | Number | Bool | Enum _ -> true
-            | _ -> false
-          in
-          (match node.kind with
-           | Array item when String.equal location "query" && scalar item -> ()
-           | _ when scalar node -> ()
-           | _ -> fail p "parameter" "unsupported parameter representation");
-          if
-            String.equal location "query"
-            && not (String.equal (str json "style" "form") "form")
-          then
-            fail p "parameter" "only form query serialization is supported";
-          if
-            String.equal location "header"
-            && not (String.equal (str json "style" "simple") "simple")
-          then
-            fail p "parameter" "only simple header serialization is supported";
-          if
-            String.equal location "path"
-            && not (String.equal (str json "style" "simple") "simple")
-          then
-            fail p "parameter" "only simple path serialization is supported";
           if boolean json "allowReserved" false then
             fail p "parameter" "allowReserved is not supported";
+          let schema_path, value, is_json =
+            match get json "schema", get json "content" with
+            | Some x, None -> child p "schema", x, false
+            | None, None -> fail p "parameter" "missing schema"
+            | Some _, Some _ ->
+              fail p "parameter" "schema and content are mutually exclusive"
+            | None, Some content ->
+              if Option.is_some (get json "style") || Option.is_some (get json "explode")
+              then
+                fail p "parameter" "content cannot use style or explode";
+              let cp = child p "content" in
+              (match fields content with
+               | [ ("application/json", media) ] ->
+                 let mp = child cp "application/json" in
+                 if Option.is_some (get media "itemSchema") then
+                   fail mp "content" "streaming itemSchema is not supported";
+                 (match get media "schema" with
+                  | Some x -> child mp "schema", x, true
+                  | None -> fail mp "content" "missing schema")
+               | _ -> fail cp "content" "expected one application/json representation")
+          in
+          let node =
+            parse
+              ~response
+              schema_path
+              (Stdlib.Printf.sprintf "%s_%s" location wire)
+              value
+          in
+          let encoding =
+            if is_json then
+              `Json
+            else
+              parameter_encoding ~config ~warn p json location node
+          in
           { wire
           ; location
           ; field = ident (Stdlib.Printf.sprintf "%s_%s" location wire)
           ; node
           ; required
-          ; explode = boolean json "explode" true
+          ; encoding
           ; description =
               Option.map (get json "description") ~f:(string (child p "description"))
           }
@@ -614,6 +922,7 @@ let generate_sources ?(config = Config.default) sources =
             in
             Some
               (parse
+                 ~response
                  (child (child (child p "content") media_type) "schema")
                  (if response then
                     "response"
@@ -624,7 +933,8 @@ let generate_sources ?(config = Config.default) sources =
         in
         let paths = fields (Option.value (get root "paths") ~default:(`Assoc [])) in
         let operations =
-          List.concat_map (sorted paths) ~f:(fun (path, item) ->
+          let visit_path (path, item) =
+            let item = Resolver.object_ resolver (child "#/paths" path) item in
             let segments =
               String.split path ~on:'/' |> List.filter ~f:(Fn.non String.is_empty)
             in
@@ -655,7 +965,10 @@ let generate_sources ?(config = Config.default) sources =
                   "path"
                   "capture must occupy one complete segment");
             if Option.is_some (get item "servers") then
-              fail (child "#/paths" path) "servers" "path-level servers are not supported";
+              report
+                (child "#/paths" path)
+                "servers"
+                "path-level servers are not supported";
             let group =
               Option.value
                 source.group
@@ -665,7 +978,7 @@ let generate_sources ?(config = Config.default) sources =
                         not (String.is_prefix x ~prefix:"{")))
                      ~default:"default")
             in
-            List.filter_map
+            filter_valid
               (sorted (fields item))
               ~f:(fun (meth, meta) ->
                 if
@@ -693,120 +1006,136 @@ let generate_sources ?(config = Config.default) sources =
                   in
                   (match security with
                    | `List _ -> ()
-                   | _ -> fail (child p "security") "security" "expected security array");
+                   | _ -> report (child p "security") "security" "expected security array");
                   if
                     Option.is_some (get meta "servers")
                     || Option.is_some (get meta "callbacks")
                   then
-                    fail
+                    report
                       p
                       "unsupported"
                       "operation servers and callbacks are not supported";
                   if not (List.is_empty (list security)) then
-                    fail p "security" "authorization generation is deferred";
-                  let params =
-                    List.mapi
-                      (list (Option.value (get item "parameters") ~default:(`List [])))
-                      ~f:(fun i x ->
-                        parameter
-                          (child
-                             (child (child "#/paths" path) "parameters")
-                             (Int.to_string i))
-                          x)
+                    report p "security" "authorization generation is deferred";
+                  let parameters json =
+                    list (Option.value (get json "parameters") ~default:(`List []))
                   in
+                  let inherited = parameters item
+                  and local = parameters meta in
+                  let has_params = not (List.is_empty inherited && List.is_empty local) in
+                  let has_body = Option.is_some (get meta "requestBody") in
+                  let read_params parent values =
+                    List.filter_mapi values ~f:(fun i x ->
+                      let path = child (child parent "parameters") (Int.to_string i) in
+                      recover ~default:None (fun () ->
+                        Some
+                          (parameter
+                             ~response:false
+                             path
+                             (Resolver.object_ resolver path x))))
+                  in
+                  let inherited = read_params (child "#/paths" path) inherited in
                   let params =
-                    List.fold
-                      (List.mapi
-                         (list (Option.value (get meta "parameters") ~default:(`List [])))
-                         ~f:(fun i x -> i, x))
-                      ~init:params
-                      ~f:(fun acc (i, x) ->
-                        let x =
-                          parameter (child (child p "parameters") (Int.to_string i)) x
-                        in
-                        x
-                        :: List.filter acc ~f:(fun y ->
-                          not
-                            (String.equal x.wire y.wire
-                             && String.equal x.location y.location)))
+                    List.fold (read_params p local) ~init:inherited ~f:(fun acc x ->
+                      x
+                      :: List.filter acc ~f:(fun y ->
+                        not
+                          (String.equal x.wire y.wire
+                           && String.equal x.location y.location)))
                   in
                   let params =
                     List.sort params ~compare:(fun a b -> String.compare a.field b.field)
                   in
+                  recover ~default:() (fun () -> check_query_keys p params);
                   let body =
-                    match get meta "requestBody" with
-                    | None -> None
-                    | Some json ->
-                      if not (boolean json "required" false) then
-                        fail
-                          (child p "requestBody")
-                          "body"
-                          "optional request bodies are not supported";
-                      (match content (child p "requestBody") json false with
-                       | None ->
-                         fail
-                           (child p "requestBody")
-                           "body"
-                           "request body requires JSON content"
-                       | Some n -> Some n)
+                    Option.bind (get meta "requestBody") ~f:(fun json ->
+                      recover ~default:None (fun () ->
+                        let bp = child p "requestBody" in
+                        let json = Resolver.object_ resolver bp json in
+                        if not (boolean json "required" false) then
+                          report bp "body" "optional request bodies are not supported";
+                        match content bp json false with
+                        | None -> fail bp "body" "request body requires JSON content"
+                        | Some n -> Some n))
+                  in
+                  let declared_responses =
+                    fields (Option.value (get meta "responses") ~default:(`Assoc []))
                   in
                   let responses =
-                    List.map
-                      (sorted
-                         (fields
-                            (Option.value (get meta "responses") ~default:(`Assoc []))))
-                      ~f:(fun (status, json) ->
-                        let rp = child (child p "responses") status in
-                        let status =
-                          match Int.of_string_opt status with
-                          | Some n
-                            when String.length status = 3
-                                 && String.for_all status ~f:Char.is_digit
-                                 && n >= 200
-                                 && n <= 599 -> n
-                          | _ -> fail rp "response" "expected concrete final status"
-                        in
-                        let node = content rp json true in
-                        let headers =
-                          List.map
-                            (sorted
-                               (fields
-                                  (Option.value (get json "headers") ~default:(`Assoc []))))
-                            ~f:(fun (name, h) ->
-                              parameter
+                    map_valid (sorted declared_responses) ~f:(fun (status, json) ->
+                      let rp = child (child p "responses") status in
+                      let json = Resolver.object_ resolver rp json in
+                      let status =
+                        match Int.of_string_opt status with
+                        | Some n
+                          when String.length status = 3
+                               && String.for_all status ~f:Char.is_digit
+                               && n >= 200
+                               && n <= 599 -> n
+                        | _ -> fail rp "response" "expected concrete final status"
+                      in
+                      let node = recover ~default:None (fun () -> content rp json true) in
+                      let headers =
+                        map_valid
+                          (sorted
+                             (fields
+                                (Option.value (get json "headers") ~default:(`Assoc []))))
+                          ~f:(fun (name, h) ->
+                            let h =
+                              Resolver.object_
+                                resolver
                                 (child (child rp "headers") name)
-                                (`Assoc
-                                    (("name", `String name)
-                                     :: ("in", `String "header")
-                                     :: fields h)))
-                        in
-                        { status; node; headers; description = str json "description" "" })
+                                h
+                            in
+                            parameter
+                              ~response:true
+                              (child (child rp "headers") name)
+                              (`Assoc
+                                  (("name", `String name)
+                                   :: ("in", `String "header")
+                                   :: fields h)))
+                      in
+                      let description =
+                        recover ~default:"" (fun () ->
+                          Option.value_map
+                            (get json "description")
+                            ~default:""
+                            ~f:(string (child rp "description")))
+                      in
+                      { status; node; headers; description })
                   in
-                  if List.is_empty responses then
-                    fail p "response" "at least one response is required";
+                  if List.is_empty declared_responses then
+                    report p "response" "at least one response is required";
                   List.iter responses ~f:(fun r ->
                     if
                       List.mem [ 204; 205; 304 ] r.status ~equal:Int.equal
                       && Option.is_some r.node
                     then
-                      fail p "response" "body-less status must not declare content");
-                  let errors =
-                    (if List.is_empty params && Option.is_none body then
-                       []
-                     else
-                       [ 400 ])
-                    @
-                    if Option.is_some body then
-                      [ 413; 415 ]
+                      report p "response" "body-less status must not declare content");
+                  let reachable =
+                    if has_body then
+                      [ 400; 413; 415 ]
+                    else if has_params then
+                      [ 400 ]
                     else
                       []
                   in
-                  List.iter errors ~f:(fun status ->
-                    if not (List.exists responses ~f:(fun r -> r.status = status)) then
-                      fail
-                        p
-                        "decode_error"
-                        (Stdlib.Printf.sprintf "missing reachable response %d" status));
+                  let errors =
+                    List.filter reachable ~f:(fun status ->
+                      if List.exists responses ~f:(fun r -> r.status = status) then
+                        true
+                      else (
+                        (match config.decode_errors with
+                         | `Auto -> ()
+                         | `Strict ->
+                           report
+                             p
+                             "decode_error"
+                             (Stdlib.Printf.sprintf
+                                "missing reachable response %d"
+                                status));
+                        false))
+                  in
                   let raw =
                     String.concat
                       ~sep:"_"
@@ -832,15 +1161,16 @@ let generate_sources ?(config = Config.default) sources =
                     ; body
                     ; responses
                     ; errors
-                    })))
+                    }))
+          in
+          List.concat_map (sorted paths) ~f:(fun path ->
+            recover ~default:[] (fun () -> visit_path path))
         in
         operations
       with
       | Invalid e ->
-        if String.is_empty scope then
-          raise (Invalid e)
-        else
-          raise (Invalid { e with path = scope ^ String.drop_prefix e.path 1 })
+        record { e with path = qualify e.path };
+        []
     in
     let operations = List.concat_map sources ~f:process in
     List.iter operations ~f:(fun o ->
@@ -849,10 +1179,15 @@ let generate_sources ?(config = Config.default) sources =
           String.equal o.path other.path && String.equal o.meth other.meth)
         > 1
       then
-        fail
-          o.id
-          "route"
-          (Stdlib.Printf.sprintf "duplicate route %s %s" (String.uppercase o.meth) o.path));
+        record
+          { path = o.id
+          ; code = "route"
+          ; message =
+              Stdlib.Printf.sprintf
+                "duplicate route %s %s"
+                (String.uppercase o.meth)
+                o.path
+          });
     let explicit_ids =
       List.filter_map operations ~f:(fun o ->
         Option.map (get o.metadata "operationId") ~f:(fun value ->
@@ -860,7 +1195,11 @@ let generate_sources ?(config = Config.default) sources =
     in
     List.iter explicit_ids ~f:(fun (id, path) ->
       if List.count explicit_ids ~f:(fun (other, _) -> String.equal id other) > 1 then
-        fail path "operation_id" (Stdlib.Printf.sprintf "duplicate operationId %s" id));
+        record
+          { path
+          ; code = "operation_id"
+          ; message = Stdlib.Printf.sprintf "duplicate operationId %s" id
+          });
     let dto_reserved =
       [ "Support"
       ; "Typed_endpoint"
@@ -953,14 +1292,35 @@ let generate_sources ?(config = Config.default) sources =
     rename
       ~reserved:[ "Dto" ]
       (List.map operations ~f:(fun o -> o.name, o.id, fun s -> o.name <- s));
-    let output =
-      Emitter.emit (List.hd_exn sources).document nodes (List.rev !ordered) operations
-    in
-    Ok output
+    if List.is_empty !diagnostics then
+      Ok (Emitter.emit (List.hd_exn sources).document (List.rev !ordered) operations)
+    else
+      errors ()
   with
-  | Invalid e -> Error [ e ]
+  | Invalid e ->
+    diagnostics := e :: !diagnostics;
+    errors ()
 ;;
 
-let generate ?config root =
-  generate_sources ?config [ { Source.name = ""; group = None; document = root } ]
+let generate_sources ?config ?on_warning ?(collect_errors = false) sources =
+  run ~collect:collect_errors ?config ?on_warning sources
+;;
+
+let generate ?config ?on_warning ?collect_errors root =
+  generate_sources
+    ?collect_errors
+    ?config
+    ?on_warning
+    [ { Source.name = ""; group = None; document = root } ]
+;;
+
+let validate_sources ?config ?on_warning sources =
+  Result.map (run ~collect:true ?config ?on_warning sources) ~f:ignore
+;;
+
+let validate ?config ?on_warning root =
+  validate_sources
+    ?config
+    ?on_warning
+    [ { Source.name = ""; group = None; document = root } ]
 ;;

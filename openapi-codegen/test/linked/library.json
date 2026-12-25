@@ -1,0 +1,82 @@
+{
+  "openapi": "3.1.2",
+  "info": {"title": "Library", "version": "1"},
+  "paths": {
+    "/shelf": {
+      "get": {
+        "operationId": "browse",
+        "parameters": [
+          {"$ref": "#/components/parameters/Limit"}
+        ],
+        "responses": {
+          "200": {"$ref": "#/components/responses/Result"}
+        }
+      },
+      "post": {
+        "operationId": "storeItem",
+        "requestBody": {"$ref": "#/components/requestBodies/NewItem"},
+        "responses": {"201": {"$ref": "#/components/responses/Result"}}
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "Limit": {"in":"query","name":"limit","schema":{"type":["integer","null"]}}
+    },
+    "requestBodies": {
+      "NewItem": {
+        "required": true,
+        "content": {"application/json":{"schema":{"$ref":"#/components/schemas/Item"}}}
+      }
+    },
+    "responses": {
+      "Result": {
+        "description":"Library entry",
+        "content":{"application/json":{"schema":{"$ref":"#/components/schemas/Entry"}}}
+      }
+    },
+    "schemas": {
+      "Entry":{"$ref":"#/components/schemas/Item"},
+      "Item": {
+        "type":"object","additionalProperties":false,
+        "required":["title"],
+        "properties":{
+          "title":{"$ref":"#/components/schemas/Title"},
+          "medium":{"$ref":"#/components/schemas/Medium"},
+          "related":{"type":"object","properties":{"a /%":{"$ref":"#/components/schemas/Medium"}},"required":["a /%"],"additionalProperties":false},
+          "subtitle":{"anyOf":[{"$ref":"#/components/schemas/Title"},{"type":"null"}]},
+          "identifier":{"$ref":"#/components/schemas/Identifier"},
+          "origin":{"$ref":"#/components/schemas/Origin"},
+          "edition":{"allOf":[{"$ref":"#/components/schemas/Base"},{"type":"object","properties":{"year":{"type":"integer"}}}]},
+          "attributes":{"$ref":"#/components/schemas/Attributes"},
+          "rating":{"anyOf":[{"type":"integer"},{"type":"boolean"}]}
+        }
+      },
+      "Title":{"allOf":[{"$ref":"#/components/schemas/Text"},{"minLength":1}]},
+      "Text":{"type":"string"},
+      "Identifier":{"oneOf":[{"type":"string"},{"type":"integer"}]},
+      "Medium":{
+        "oneOf":[{"$ref":"#/components/schemas/Paper"},{"$ref":"#/components/schemas/Sound"}],
+        "discriminator":{
+          "propertyName":"kind",
+          "mapping":{"book":"#/components/schemas/Paper","album":"#/components/schemas/Album"}
+        }
+      },
+      "Paper":{"type":"object","required":["kind"],"properties":{"kind":{"const":"book"}}},
+      "Sound":{"$ref":"#/components/schemas/Album"},
+      "Album":{"type":"object","required":["kind"],"properties":{"kind":{"const":"album"}}},
+      "Base":{"$ref":"#/components/schemas/Closed"},
+      "Closed":{"type":"object","additionalProperties":false,"properties":{"volume":{"type":"integer"}}},
+      "Origin":{
+        "allOf":[
+          {"type":"object","properties":{"year":{"type":"integer"}}},
+          {"type":"object","properties":{"city":{"type":"string"}}}
+        ],
+        "unevaluatedProperties":false
+      },
+      "Attributes":{
+        "type":"object","patternProperties":{"^tag-":{"type":"string"}},"additionalProperties":false
+      }
+    }
+  }
+}

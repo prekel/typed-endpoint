@@ -2,7 +2,7 @@
 
 (name typed-endpoint)
 
-(version 0.4.3)
+(version 0.5.0)
 
 (generate_opam_files true)
 
@@ -145,7 +145,7 @@
 (package
  (name typed-endpoint-openapi)
  (synopsis "OpenAPI-first OCaml DTO and server generator")
- (description "Generates typed-endpoint DTOs and server bindings with shared types from dereferenced OpenAPI 3.0.3 or 3.2.1 JSON documents.")
+ (description "Generates typed-endpoint DTOs and server bindings with shared types from OpenAPI 3.x JSON documents with local references.")
  (depends
   (ocaml (>= 4.14.1))
   (typed-endpoint (= :version))

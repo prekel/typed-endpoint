@@ -15,6 +15,10 @@ let render_schema (schema : Contract.Schema.t) =
   | None -> Json_schema.to_yojson_packed schema.value
 ;;
 
+let json_content schema =
+  "content", yo_obj [ "application/json", yo_obj [ "schema", schema ] ]
+;;
+
 let render_param (param : Contract.param) =
   yo_obj
     ([ "name", yo_str param.name
@@ -26,19 +30,18 @@ let render_param (param : Contract.param) =
             | `Header -> "header") )
      ; "required", yo_bool param.required
      ; "description", yo_str param.metadata.description
-     ; "schema", render_schema param.schema
      ]
      @
-     match param.query_encoding with
-     | None -> []
-     | Some encoding ->
-       [ "style", yo_str "form"
-       ; ( "explode"
-         , yo_bool
-             (match encoding with
-              | `Csv -> false
-              | `Repeated -> true) )
-       ])
+     let schema = render_schema param.schema in
+     let styled style explode =
+       [ "schema", schema; "style", yo_str style; "explode", yo_bool explode ]
+     in
+     match param.parameter_encoding with
+     | None -> [ "schema", schema ]
+     | Some `Json -> [ json_content schema ]
+     | Some (`Csv | `Object `Form) -> styled "form" false
+     | Some (`Repeated | `Object (`Exploded _)) -> styled "form" true
+     | Some (`Object (`Deep_object _)) -> styled "deepObject" true)
 ;;
 
 let render_request_body = function
@@ -127,7 +130,10 @@ let render_response_payload (payload : Contract.response_payload) =
       , yo_obj
           [ "required", yo_bool header.required
           ; "description", yo_str header.metadata.description
-          ; "schema", render_schema header.schema
+          ; (if header.json then
+               json_content (render_schema header.schema)
+             else
+               "schema", render_schema header.schema)
           ] ))
   in
   yo_obj

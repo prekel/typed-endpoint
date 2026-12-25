@@ -6,7 +6,7 @@ PACKAGES = ./typed-endpoint.opam ./typed-endpoint-ppx.opam ./typed-endpoint-opiu
 	./typed-endpoint-testing.opam ./typed-endpoint-openapi.opam \
 	./typed-endpoint-mapper.opam ./typed-endpoint-mapper-ppx.opam
 
-RELEASE_VERSION = 0.4.3
+RELEASE_VERSION = 0.5.0
 RELEASE_DIR = _release
 
 .PHONY: create_switch
@@ -65,6 +65,7 @@ check: fmt build test package
 .PHONY: release-check
 release-check: check
 	git diff --check
+	./scripts/production_install_check.sh
 
 .PHONY: release-artifacts
 release-artifacts:
