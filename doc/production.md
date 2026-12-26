@@ -17,13 +17,29 @@ JSON по умолчанию принимается для `application/json`; �
 задаются через `Request.json ~media_types`. Content-Type допускает параметры.
 Runtime и OpenAPI используют один список типов с одним codec и схемой;
 суффиксный wildcard `application/*+json` и `application/+json` запрещены.
-Текст принимается как `text/plain`. Backend обязан остановить буферизацию после
-`max_body_bytes`; декларация нулевого или отрицательного лимита не компилируется.
+Backend обязан остановить буферизацию после `max_body_bytes`. Декларация
+нулевого или отрицательного лимита не компилируется.
 Multipart, form data и streaming response пока не входят в API.
 
-`Response.binary ?description ()` возвращает полностью буферизованный `string`
-как байты с `Content-Type: application/octet-stream` без `charset`, экранирования
-или перекодирования. OpenAPI описывает ответ как `type: string`, `format: binary`.
+## Тип содержимого
+
+`Request.text` и `Response.text` по умолчанию используют `text/plain`,
+а `Request.binary` и `Response.binary` используют `application/octet-stream`.
+Через `~content_type` можно задать один тип без параметров и масок, например
+`text/html` или `application/zip`. При чтении запроса регистр и параметры
+заголовка игнорируются.
+Если тип не совпадает, `Request_body.reject` по умолчанию возвращает 415.
+
+`Response.json` принимает `~content_type` с теми же ограничениями, что и
+отдельное значение в `Request.json ~media_types`. При объединении ответов
+одного статуса OpenAPI группирует JSON-схемы по типу содержимого.
+Если разные кодеки (например, текст и JSON) объявляют один тип для одного
+статуса, `compile` возвращает `Invalid_content_type`.
+
+`Response.text` добавляет к типу параметр `charset=utf-8` в заголовке.
+`Response.binary` отправляет байты из `string` целиком, без перекодирования
+и добавления `charset`. Заголовок ответа и ключ `content` в OpenAPI используют
+тип в нижнем регистре. Схема остаётся `type: string`, `format: binary`.
 Типизированные заголовки добавляются через `Response.with_header`.
 
 ## URI и query

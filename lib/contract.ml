@@ -221,16 +221,18 @@ type request_body =
   | Text_body of
       { metadata : Documentation.t
       ; max_body_bytes : int
+      ; content_type : string
       }
   | Binary_body of
       { metadata : Documentation.t
       ; max_body_bytes : int
+      ; content_type : string
       }
 
 type response_content =
-  | Text
-  | Binary
-  | Json of Schema.t list
+  | Text of string
+  | Binary of string
+  | Json of string * Schema.t list
 
 type response_header =
   { name : string
@@ -351,6 +353,12 @@ module Compile_error = struct
         ; path : string
         ; media_types : string list
         }
+    | Invalid_content_type of
+        { meth : string
+        ; path : string
+        ; status : int option
+        ; content_type : string
+        }
     | Reserved_request_header of
         { meth : string
         ; path : string
@@ -457,6 +465,13 @@ module Compile_error = struct
       ^ meth
       ^ " "
       ^ path
+    | Invalid_content_type { meth; path; status; content_type } ->
+      let target =
+        match status with
+        | None -> "request"
+        | Some status -> "response " ^ Int.to_string status
+      in
+      Printf.sprintf "invalid %s content type %S: %s %s" target content_type meth path
     | Reserved_request_header { meth; path; name } ->
       "request header " ^ name ^ " is reserved: " ^ meth ^ " " ^ path
     | Invalid_header_name { meth; path; name } ->
@@ -657,22 +672,27 @@ let route_shape path =
   |> String.concat ~sep:"/"
 ;;
 
+let media_type_token s =
+  (not (String.is_empty s))
+  && String.for_all s ~f:(fun char ->
+    Char.is_alphanum char || String.mem "!#$%&'+-.^_`|~" char)
+;;
+
+let valid_content_type value =
+  match String.lsplit2 value ~on:'/' with
+  | Some (kind, subtype) -> media_type_token kind && media_type_token subtype
+  | None -> false
+;;
+
 let valid_json_media_type value =
-  let token s =
-    (not (String.is_empty s))
-    && String.for_all s ~f:(function
-      | 'a' .. 'z'
-      | '0' .. '9'
-      | '!' | '#' | '$' | '%' | '&' | '\'' | '^' | '_' | '.' | '+' | '-' | '`' | '|' | '~'
-        -> true
-      | _ -> false)
-  in
   String.equal value "application/json"
   ||
   match String.chop_prefix value ~prefix:"application/" with
   | None -> false
   | Some subtype ->
-    String.is_suffix subtype ~suffix:"+json" && String.length subtype > 5 && token subtype
+    String.is_suffix subtype ~suffix:"+json"
+    && String.length subtype > 5
+    && media_type_token subtype
 ;;
 
 let valid_http_status status = status >= 200 && status <= 599
@@ -876,28 +896,22 @@ let deduplicate_schemas schemas =
 ;;
 
 let merge_payloads primary secondary =
-  let contents = primary.content @ secondary.content in
-  let has_text =
-    List.exists contents ~f:(function
-      | Text -> true
-      | Binary | Json _ -> false)
+  let text, binary, json =
+    List.partition3_map (primary.content @ secondary.content) ~f:(function
+      | Text content_type -> `Fst content_type
+      | Binary content_type -> `Snd content_type
+      | Json (content_type, schemas) -> `Trd (content_type, schemas))
   in
-  let has_binary =
-    List.exists contents ~f:(function
-      | Binary -> true
-      | Text | Json _ -> false)
+  let unique types ~f =
+    List.dedup_and_sort types ~compare:String.compare |> List.map ~f
   in
-  let schemas =
-    List.concat_map contents ~f:(function
-      | Text | Binary -> []
-      | Json schemas -> schemas)
-    |> deduplicate_schemas
-  in
+  let text_content = unique text ~f:(fun content_type -> Text content_type) in
+  let binary_content = unique binary ~f:(fun content_type -> Binary content_type) in
   let json_content =
-    if List.is_empty schemas then
-      []
-    else
-      [ Json schemas ]
+    Map.of_alist_multi (module String) json
+    |> Map.to_alist
+    |> List.map ~f:(fun (content_type, schemas) ->
+      Json (content_type, deduplicate_schemas (List.concat schemas)))
   in
   let headers =
     List.fold secondary.headers ~init:primary.headers ~f:(fun headers header ->
@@ -917,20 +931,7 @@ let merge_payloads primary secondary =
       else
         links @ [ entry ])
   in
-  { primary with
-    headers
-  ; links
-  ; content =
-      (if has_text then
-         [ Text ]
-       else
-         [])
-      @ (if has_binary then
-           [ Binary ]
-         else
-           [])
-      @ json_content
-  }
+  { primary with headers; links; content = text_content @ binary_content @ json_content }
 ;;
 
 let add_response responses additional =
@@ -976,8 +977,8 @@ let schemas_of_endpoint (endpoint : endpoint) =
     List.concat_map endpoint.responses ~f:(fun response ->
       List.map response.payload.headers ~f:(fun header -> header.schema)
       @ List.concat_map response.payload.content ~f:(function
-        | Text | Binary -> []
-        | Json schemas -> schemas))
+        | Text _ | Binary _ -> []
+        | Json (_, schemas) -> schemas))
   in
   params @ request @ responses
 ;;
@@ -1166,7 +1167,15 @@ let compile (groups : group list) : (Compiled.t, Compile_error.t list) Result.t 
                   add_error
                     (Compile_error.Invalid_body_limit
                        { meth = route.meth; path; max_body_bytes }));
+              let invalid_content_type status content_type =
+                add_error
+                  (Compile_error.Invalid_content_type
+                     { meth = route.meth; path; status; content_type })
+              in
               (match endpoint.request_body with
+               | (Text_body { content_type; _ } | Binary_body { content_type; _ })
+                 when not (valid_content_type content_type) ->
+                 invalid_content_type None content_type
                | Json_body { media_types; _ }
                  when List.is_empty media_types
                       || not (List.for_all media_types ~f:valid_json_media_type) ->
@@ -1266,6 +1275,17 @@ let compile (groups : group list) : (Compiled.t, Compile_error.t list) Result.t 
                      { meth = route.meth; path; status }));
               let endpoint = add_implicit_responses endpoint in
               List.iter endpoint.responses ~f:(fun response ->
+                let seen = Hash_set.create (module String) in
+                List.iter response.payload.content ~f:(fun representation ->
+                  let content_type, valid =
+                    match representation with
+                    | Text value | Binary value -> value, valid_content_type value
+                    | Json (value, _) -> value, valid_json_media_type value
+                  in
+                  if
+                    (not valid) || Result.is_error (Hash_set.strict_add seen content_type)
+                  then
+                    invalid_content_type (Some response.status) content_type);
                 duplicate_response_headers response.payload.headers
                 |> List.iter ~f:(fun header ->
                   let key =

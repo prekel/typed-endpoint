@@ -267,7 +267,8 @@ let response_exn ~document ~path ~meth ~status ~headers ~body =
       | Some media -> media
     in
     let value =
-      if String.equal actual "application/json" then (
+      if String.equal actual "application/json" || String.is_suffix actual ~suffix:"+json"
+      then (
         try
           Yojson.Safe.from_string body
         with

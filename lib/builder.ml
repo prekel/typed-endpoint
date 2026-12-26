@@ -903,11 +903,15 @@ module Make (B : Backend.S) = struct
     ; cases : int list
     }
 
+  let default_json_content_type = "application/json"
+  let default_text_content_type = "text/plain"
+  let default_binary_content_type = "application/octet-stream"
+
   module Response = struct
     type _ payload =
-      | Json : (module Response_payload.S with type t = 'a) -> 'a payload
-      | PlainText : string payload
-      | Binary : string payload
+      | Json : string * (module Response_payload.S with type t = 'a) -> 'a payload
+      | Text : string -> string payload
+      | Binary : string -> string payload
       | Empty : unit payload
 
     type _ t =
@@ -921,24 +925,36 @@ module Make (B : Backend.S) = struct
       | With_relation : 'a relation * 'a t -> 'a t
 
     let json
-      : type a. ?description:string -> (module Response_payload.S with type t = a) -> a t
+          (type a)
+          ?(content_type = default_json_content_type)
+          ?description
+          (module P : Response_payload.S with type t = a)
+      : a t
       =
-      fun ?description (module P : Response_payload.S with type t = a) ->
       let metadata = documentation_of_schema P.t_jsonschema in
       let metadata =
         { metadata with
           description = Option.value description ~default:metadata.description
         }
       in
-      Payload { payload = Json (module P); metadata }
+      Payload { payload = Json (String.lowercase content_type, (module P)); metadata }
     ;;
 
-    let text ?(description = "") () : string t =
-      Payload { payload = PlainText; metadata = Documentation.v ~description () }
+    let text ?(content_type = default_text_content_type) ?(description = "") () : string t
+      =
+      Payload
+        { payload = Text (String.lowercase content_type)
+        ; metadata = Documentation.v ~description ()
+        }
     ;;
 
-    let binary ?(description = "") () : string t =
-      Payload { payload = Binary; metadata = Documentation.v ~description () }
+    let binary ?(content_type = default_binary_content_type) ?(description = "") ()
+      : string t
+      =
+      Payload
+        { payload = Binary (String.lowercase content_type)
+        ; metadata = Documentation.v ~description ()
+        }
     ;;
 
     let empty ?(description = "") () : unit t =
@@ -1037,14 +1053,16 @@ module Make (B : Backend.S) = struct
           ; media_types : string list
           }
           -> 'a Request_body.t spec
-      | PlainText :
+      | Text :
           { metadata : Documentation.t
           ; max_body_bytes : int
+          ; content_type : string
           }
           -> string Request_body.t spec
       | Binary :
           { metadata : Documentation.t
           ; max_body_bytes : int
+          ; content_type : string
           }
           -> string Request_body.t spec
 
@@ -1062,7 +1080,7 @@ module Make (B : Backend.S) = struct
     let json
           (type a)
           ?max_body_bytes
-          ?(media_types = [ "application/json" ])
+          ?(media_types = [ default_json_content_type ])
           (module R : Request_payload.S with type t = a)
           ~app_limit
       : a Request_body.t spec
@@ -1077,21 +1095,33 @@ module Make (B : Backend.S) = struct
         }
     ;;
 
-    let text ?max_body_bytes ?(description = "") () ~app_limit
+    let text
+          ?max_body_bytes
+          ?(content_type = default_text_content_type)
+          ?(description = "")
+          ()
+          ~app_limit
       : string Request_body.t spec
       =
-      PlainText
+      Text
         { metadata = Documentation.v ~description ()
         ; max_body_bytes = body_limit ~app_limit ~max_body_bytes
+        ; content_type = String.lowercase content_type
         }
     ;;
 
-    let binary ?max_body_bytes ?(description = "") () ~app_limit
+    let binary
+          ?max_body_bytes
+          ?(content_type = default_binary_content_type)
+          ?(description = "")
+          ()
+          ~app_limit
       : string Request_body.t spec
       =
       Binary
         { metadata = Documentation.v ~description ()
         ; max_body_bytes = body_limit ~app_limit ~max_body_bytes
+        ; content_type = String.lowercase content_type
         }
     ;;
   end
@@ -1526,41 +1556,27 @@ module Make (B : Backend.S) = struct
       |> String.lowercase)
   ;;
 
+  let string_request_body req0 ~max_body_bytes ~content_type =
+    Request_body.create (fun () ->
+      let actual = media_type req0 in
+      if not (Option.value_map actual ~default:false ~f:(String.equal content_type)) then
+        return
+          (Error
+             (Decode_error.Unsupported_media_type { expected = [ content_type ]; actual }))
+      else (
+        let%map body = B.body_to_string ~max_bytes:max_body_bytes req0 in
+        Result.map_error body ~f:(fun `Too_large ->
+          Decode_error.Body_too_large { max_bytes = max_body_bytes })))
+  ;;
+
   let request_argument : type req. req Request.spec -> B.req -> req =
     fun spec req0 ->
     match spec with
     | Request.Empty -> ()
-    | Request.PlainText { max_body_bytes; _ } ->
-      Request_body.create (fun () ->
-        let actual = media_type req0 in
-        if not (Option.value_map actual ~default:false ~f:(String.equal "text/plain"))
-        then
-          return
-            (Error
-               (Decode_error.Unsupported_media_type
-                  { expected = [ "text/plain" ]; actual }))
-        else (
-          let%map body = B.body_to_string ~max_bytes:max_body_bytes req0 in
-          Result.map_error body ~f:(fun `Too_large ->
-            Decode_error.Body_too_large { max_bytes = max_body_bytes })))
-    | Request.Binary { max_body_bytes; _ } ->
-      Request_body.create (fun () ->
-        let actual = media_type req0 in
-        if
-          not
-            (Option.value_map
-               actual
-               ~default:false
-               ~f:(String.equal "application/octet-stream"))
-        then
-          return
-            (Error
-               (Decode_error.Unsupported_media_type
-                  { expected = [ "application/octet-stream" ]; actual }))
-        else (
-          let%map body = B.body_to_string ~max_bytes:max_body_bytes req0 in
-          Result.map_error body ~f:(fun `Too_large ->
-            Decode_error.Body_too_large { max_bytes = max_body_bytes })))
+    | Request.Text { max_body_bytes; content_type; _ } ->
+      string_request_body req0 ~max_body_bytes ~content_type
+    | Request.Binary { max_body_bytes; content_type; _ } ->
+      string_request_body req0 ~max_body_bytes ~content_type
     | Request.JSON { payload = (module Rq); max_body_bytes; media_types } ->
       Request_body.create (fun () ->
         let actual = media_type req0 in
@@ -1632,26 +1648,15 @@ module Make (B : Backend.S) = struct
         let headers = Option.to_list header @ headers in
         render headers response (snd value)
       | Response.Payload { payload; _ } ->
+        let send content_type body =
+          B.respond ~status ~headers:(("content-type", content_type) :: headers) ~body ()
+        in
         (match payload with
          | Response.Empty -> B.respond ~status ~headers ~body:"" ()
-         | Response.PlainText ->
-           B.respond
-             ~status
-             ~headers:(("content-type", "text/plain; charset=utf-8") :: headers)
-             ~body:value
-             ()
-         | Response.Binary ->
-           B.respond
-             ~status
-             ~headers:(("content-type", "application/octet-stream") :: headers)
-             ~body:value
-             ()
-         | Response.Json (module P) ->
-           B.respond
-             ~status
-             ~headers:(("content-type", "application/json") :: headers)
-             ~body:(P.to_yojson value |> Yojson.Safe.to_string)
-             ())
+         | Response.Text content_type -> send (content_type ^ "; charset=utf-8") value
+         | Response.Binary content_type -> send content_type value
+         | Response.Json (content_type, (module P)) ->
+           send content_type (P.to_yojson value |> Yojson.Safe.to_string))
     in
     render [] spec value
   ;;
@@ -1876,10 +1881,10 @@ module Make (B : Backend.S) = struct
       fun r ->
       match r with
       | Request.Empty -> Contract.No_body
-      | Request.PlainText { metadata; max_body_bytes } ->
-        Text_body { metadata; max_body_bytes }
-      | Request.Binary { metadata; max_body_bytes } ->
-        Binary_body { metadata; max_body_bytes }
+      | Request.Text { metadata; max_body_bytes; content_type } ->
+        Text_body { metadata; max_body_bytes; content_type }
+      | Request.Binary { metadata; max_body_bytes; content_type } ->
+        Binary_body { metadata; max_body_bytes; content_type }
       | Request.JSON { payload = (module Rq); max_body_bytes; media_types } ->
         Json_body
           { schema = contract_schema Rq.t_jsonschema
@@ -1925,12 +1930,13 @@ module Make (B : Backend.S) = struct
       | Response.Payload { payload; metadata } ->
         (match payload with
          | Response.Empty -> { metadata; content = []; headers = []; links = [] }
-         | Response.PlainText ->
-           { metadata; content = [ Text ]; headers = []; links = [] }
-         | Response.Binary -> { metadata; content = [ Binary ]; headers = []; links = [] }
-         | Response.Json (module P) ->
+         | Response.Text content_type ->
+           { metadata; content = [ Text content_type ]; headers = []; links = [] }
+         | Response.Binary content_type ->
+           { metadata; content = [ Binary content_type ]; headers = []; links = [] }
+         | Response.Json (content_type, (module P)) ->
            { metadata
-           ; content = [ Json [ contract_schema P.t_jsonschema ] ]
+           ; content = [ Json (content_type, [ contract_schema P.t_jsonschema ]) ]
            ; headers = []
            ; links = []
            })
@@ -2043,7 +2049,7 @@ module Make (B : Backend.S) = struct
       : type request. request Request.spec -> Status.client_error list
       = function
       | Request.Empty -> []
-      | Request.PlainText _ -> [ `Request_entity_too_large; `Unsupported_media_type ]
+      | Request.Text _ -> [ `Request_entity_too_large; `Unsupported_media_type ]
       | Request.Binary _ -> [ `Request_entity_too_large; `Unsupported_media_type ]
       | Request.JSON _ ->
         [ `Bad_request; `Request_entity_too_large; `Unsupported_media_type ]
@@ -2314,6 +2320,12 @@ module Make (B : Backend.S) = struct
           { meth : string
           ; path : string
           ; media_types : string list
+          }
+      | Invalid_content_type of
+          { meth : string
+          ; path : string
+          ; status : int option
+          ; content_type : string
           }
       | Reserved_request_header of
           { meth : string
@@ -2948,7 +2960,7 @@ module Make (B : Backend.S) = struct
       | Response.With_relation (_, rest) -> body_json rest value
       | Response.With_link (_, _, rest) -> body_json rest value
       | Response.With_header (_, rest) -> body_json rest (snd value)
-      | Response.Payload { payload = Json (module P); _ } -> Some (P.to_yojson value)
+      | Response.Payload { payload = Json (_, (module P)); _ } -> Some (P.to_yojson value)
       | Response.Payload _ -> None
     ;;
 

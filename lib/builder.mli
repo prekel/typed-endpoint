@@ -812,20 +812,24 @@ module Make (B : Backend.S) : sig
       -> (module Request_payload.S with type t = 'a)
       -> 'a Request_body.t t
 
-    (** A text body requiring [Content-Type: text/plain] when read.
+    (** A text body. [content_type] defaults to [text/plain] and must be a
+        concrete media type without parameters. The incoming Content-Type
+        is matched case-insensitively, ignoring parameters.
         [description] defaults to the empty string. *)
     val text
       :  ?max_body_bytes:int
+      -> ?content_type:string
       -> ?description:string
       -> unit
       -> string Request_body.t t
 
-    (** An opaque byte string requiring
-            [Content-Type: application/octet-stream] when read. The backend
-            enforces [max_body_bytes] before returning the body. [description]
-            defaults to the empty string. *)
+    (** An opaque byte string. [content_type] defaults to [application/octet-stream]
+        and must be a concrete media type without parameters. [Request_body.read]
+        ignores parameters and case when checking the incoming Content-Type.
+        [description] defaults to the empty string. *)
     val binary
       :  ?max_body_bytes:int
+      -> ?content_type:string
       -> ?description:string
       -> unit
       -> string Request_body.t t
@@ -849,18 +853,27 @@ module Make (B : Backend.S) : sig
         overrides the DTO description for this response only, including an
         explicitly empty string. Omission preserves the schema description,
         which defaults to the empty string. The DTO schema, component name,
-        and runtime encoder are unchanged. *)
-    val json : ?description:string -> (module Response_payload.S with type t = 'a) -> 'a t
+        and runtime encoder are unchanged. [content_type] defaults to
+        [application/json] and also accepts concrete [application/subtype+json]
+        media types without parameters. *)
+    val json
+      :  ?content_type:string
+      -> ?description:string
+      -> (module Response_payload.S with type t = 'a)
+      -> 'a t
 
-    (** Declares a [text/plain] response. [description] defaults to the empty
-        string, which is retained in the required OpenAPI response field. *)
-    val text : ?description:string -> unit -> string t
+    (** Declares UTF-8 text. [content_type] defaults to [text/plain] and must
+        be a concrete media type without parameters. The response header adds
+        [charset=utf-8] to the declared media type. [description] defaults to
+        the empty string. *)
+    val text : ?content_type:string -> ?description:string -> unit -> string t
 
-    (** Declares an [application/octet-stream] response. The payload is an
-        OCaml string of bytes, emitted unchanged without a charset parameter.
-        The body is fully buffered; streaming is not supported. [description]
-        defaults to the empty string. *)
-    val binary : ?description:string -> unit -> string t
+    (** Emits a fully buffered byte string unchanged, without adding a charset.
+        [content_type] defaults to [application/octet-stream] and must be a
+        concrete media type without parameters, e.g. [application/zip]. The
+        header and OpenAPI use its lowercase form. [description] defaults to
+        the empty string. *)
+    val binary : ?content_type:string -> ?description:string -> unit -> string t
 
     (** Declares a body-less response, for example a [`No_content] case.
         [description] defaults to the empty string, which is retained in the
@@ -1546,6 +1559,14 @@ module Make (B : Backend.S) : sig
           }
       (** JSON media types must be a non-empty list of concrete application/json
           or application/subtype+json tokens, without parameters or wildcards. *)
+      | Invalid_content_type of
+          { meth : string
+          ; path : string
+          ; status : int option
+          ; content_type : string
+          }
+      (** A declared media type is invalid or conflicts with another representation
+          of the same status. [status] is [None] for request bodies. *)
       | Reserved_request_header of
           { meth : string
           ; path : string

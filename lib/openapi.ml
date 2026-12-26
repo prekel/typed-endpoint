@@ -46,20 +46,19 @@ let render_param (param : Contract.param) =
 
 let render_request_body = function
   | Contract.No_body -> None
-  | Text_body { metadata; _ } ->
+  | Text_body { metadata; content_type; _ } ->
     Some
       (yo_obj
          [ "required", yo_bool true
          ; "description", yo_str metadata.description
-         ; "content", yo_obj [ "text/plain", yo_obj [ "schema", text_schema ] ]
+         ; "content", yo_obj [ content_type, yo_obj [ "schema", text_schema ] ]
          ])
-  | Binary_body { metadata; _ } ->
+  | Binary_body { metadata; content_type; _ } ->
     Some
       (yo_obj
          [ "required", yo_bool true
          ; "description", yo_str metadata.description
-         ; ( "content"
-           , yo_obj [ "application/octet-stream", yo_obj [ "schema", binary_schema ] ] )
+         ; "content", yo_obj [ content_type, yo_obj [ "schema", binary_schema ] ]
          ])
   | Json_body { schema; metadata; media_types; _ } ->
     Some
@@ -77,7 +76,7 @@ let render_json_schemas schemas =
   match schemas with
   | [] -> yo_bool true
   | [ schema ] -> render_schema schema
-  | schemas -> yo_obj [ "oneOf", yo_list (List.map schemas ~f:render_schema) ]
+  | schemas -> yo_obj [ "anyOf", yo_list (List.map schemas ~f:render_schema) ]
 ;;
 
 let render_link (link : Contract.Openapi.Link.t) =
@@ -115,11 +114,11 @@ let render_link (link : Contract.Openapi.Link.t) =
 
 let render_response_payload (payload : Contract.response_payload) =
   let content =
-    List.filter_map payload.content ~f:(function
-      | Text -> Some ("text/plain", yo_obj [ "schema", text_schema ])
-      | Binary -> Some ("application/octet-stream", yo_obj [ "schema", binary_schema ])
-      | Json schemas ->
-        Some ("application/json", yo_obj [ "schema", render_json_schemas schemas ]))
+    List.map payload.content ~f:(function
+      | Text content_type -> content_type, yo_obj [ "schema", text_schema ]
+      | Binary content_type -> content_type, yo_obj [ "schema", binary_schema ]
+      | Json (content_type, schemas) ->
+        content_type, yo_obj [ "schema", render_json_schemas schemas ])
   in
   let headers =
     payload.headers

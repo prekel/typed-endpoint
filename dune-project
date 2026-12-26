@@ -2,7 +2,7 @@
 
 (name typed-endpoint)
 
-(version 0.5.0)
+(version 0.5.1)
 
 (generate_opam_files true)
 

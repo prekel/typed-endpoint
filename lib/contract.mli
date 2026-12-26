@@ -271,21 +271,21 @@ type request_body =
   | Text_body of
       { metadata : Documentation.t
       ; max_body_bytes : int
-      } (** A [text/plain] entity passed to the request decoder as text. *)
+      ; content_type : string
+      } (** Text with a single declared media type. *)
   | Binary_body of
       { metadata : Documentation.t
       ; max_body_bytes : int
-      }
-  (** An [application/octet-stream] entity represented as an OCaml string
-            of bytes. *)
+      ; content_type : string
+      } (** Raw bytes with a single declared media type. *)
 
-(** A response representation advertised for one status code. [Json] accepts
-    multiple schemas because independently introduced responses for the same
-    status are merged and rendered as an OpenAPI [oneOf]. *)
+(** A response representation advertised for one status code. JSON schemas
+    for the same media type are merged with [anyOf] because the schemas can
+    overlap. *)
 type response_content =
-  | Text
-  | Binary (** An [application/octet-stream] representation of raw bytes. *)
-  | Json of Schema.t list
+  | Text of string
+  | Binary of string (** Raw bytes with the given media type. *)
+  | Json of string * Schema.t list
 
 (** One response header declared for a status. Header names are compared
     case-insensitively during validation, while [name] is retained for OpenAPI
@@ -446,6 +446,14 @@ module Compile_error : sig
         }
     (** A JSON body has no allowed media types, or an entry is not a concrete
         application/json or application/subtype+json token without parameters. *)
+    | Invalid_content_type of
+        { meth : string
+        ; path : string
+        ; status : int option
+        ; content_type : string
+        }
+    (** A declared media type is invalid or conflicts with another representation
+        of the same status. [status] is [None] for request bodies. *)
     | Reserved_request_header of
         { meth : string
         ; path : string

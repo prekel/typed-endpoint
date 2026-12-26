@@ -392,25 +392,47 @@ handler — `Request_body.t`. Вызов `Request_body.read` возвращае�
 эффекте backend; `Request_body.reject` применяет настроенный ответ при ошибке.
 Тело и `Content-Type` проверяются только при первом чтении.
 
+### Тип содержимого
+
+Задавайте `~content_type` в декларации тела. Она определяет заголовок ответа
+и ключ в OpenAPI. Например, для одного маршрута можно объявить HTML-страницу
+на `200` и JSON с описанием ошибки на `404`.
+
+```ocaml
+|> returns
+     (case `OK (Response.text ~content_type:"text/html" ())
+      <|> case `Not_found (Response.json ~content_type:"application/problem+json" (module Problem)))
+```
+
+`Response.text` по умолчанию использует `text/plain` и добавляет
+`charset=utf-8` в заголовок. Для текстового запроса подходит, например,
+`Request.text ~content_type:"text/markdown" ()`. У `Response.json` допустимы
+`application/json` (по умолчанию) и конкретные типы вида `application/subtype+json`.
+Тип задаётся без параметров. Автоматического выбора по `Accept` пока нет.
+Предлагаемый API описан в [ADR 0005](doc/adr/0005-response-content-negotiation.md).
+
 `Request.json` по умолчанию принимает только `application/json`. Для vendor
 JSON перечислите конкретные типы через
 `~media_types:[ "application/json"; "application/vnd.example+json" ]`:
 runtime и OpenAPI используют один список и один codec. Суффиксный wildcard
 `application/*+json` не поддерживается.
 
-`Response.binary ()` возвращает `string` как неизменённую последовательность
-байтов с `Content-Type: application/octet-stream` без `charset`. Например:
+`Response.binary ()` возвращает байты из `string` без изменений. По умолчанию
+`Content-Type` равен `application/octet-stream`. Для готового ZIP-архива
+укажите `~content_type:"application/zip"`.
 
 ```ocaml
-get / "download"
-|> documented
-|> accepts Request.empty
-|> returns (case `OK (Response.binary ~description:"File contents" ()))
-==> fun ok () () -> respond ok "\000\255"
+let download zip_bytes =
+  get / "download"
+  |> documented
+  |> accepts Request.empty
+  |> returns (case `OK (Response.binary ~content_type:"application/zip" ()))
+  ==> fun ok () () -> respond ok zip_bytes
 ```
 
-В OpenAPI ответ получает схему `type: string`, `format: binary`. Тело целиком
-находится в памяти; streaming пока не поддерживается.
+Для загрузки архива используйте `Request.binary ~content_type:"application/zip" ()`.
+В обоих случаях OpenAPI публикует выбранный тип со схемой `type: string`,
+`format: binary`. Тело целиком находится в памяти.
 
 Если один guard или набор зависимостей используется несколькими маршрутами,
 контекст один раз прикрепляется через `Group.make_with_context`. Его тип
@@ -438,7 +460,7 @@ Opium использует отдельный шаг mount: `Compiled.app` во�
 ## Установка из GitHub
 
 Пакеты находятся в одном репозитории и требуют одинаковую версию.
-Скрипт ниже устанавливает текущий релиз `v0.5.0`, а если пакеты уже установлены —
+Скрипт ниже устанавливает текущий релиз `v0.5.1`, а если пакеты уже установлены —
 обновляет их до этой версии, предварительно заменяя существующие pin.
 Для установки всех пакетов нужен switch OCaml 5.1.1 или новее:
 
@@ -456,7 +478,7 @@ typed_endpoint_packages=(
   typed-endpoint-mapper-ppx
 )
 for package in "${typed_endpoint_packages[@]}"; do
-  opam pin add -yn "$package" 'git+https://github.com/prekel/typed-endpoint.git#v0.5.0'
+  opam pin add -yn "$package" 'git+https://github.com/prekel/typed-endpoint.git#v0.5.1'
 done
 opam install "${typed_endpoint_packages[@]}"
 ```
