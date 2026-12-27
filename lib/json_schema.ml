@@ -12,12 +12,32 @@ let () =
 type 'a t =
   { value : Yojson.Safe.t
   ; schema_name : string option
+  ; derived_name : string option
+  ; dependencies : Yojson.Safe.t Map.M(String).t
   ; description : string option
   ; tags : string list
   }
 
-let create value = { value; schema_name = None; description = None; tags = [] }
-let map_value schema ~f = { schema with value = f schema.value }
+let create value =
+  { value
+  ; schema_name = None
+  ; description = None
+  ; tags = []
+  ; derived_name = None
+  ; dependencies = Map.empty (module String)
+  }
+;;
+
+let map_value schema ~f =
+  let value = f schema.value in
+  let dependencies =
+    match schema.derived_name with
+    | Some name when Map.mem schema.dependencies name ->
+      Map.set schema.dependencies ~key:name ~data:value
+    | _ -> schema.dependencies
+  in
+  { schema with value; dependencies }
+;;
 
 let with_openapi ?schema_name ?description ?tags schema =
   { schema with
@@ -49,21 +69,20 @@ type additional_properties =
   | Deny
   | Schema of packed
 
-let contramap (schema : 'a t) ~f:(_ : 'b -> 'a) : 'b t =
+(* The index is phantom. Keep this copy private to constructors that
+   establish the new index from the wire representation. *)
+let reindex (schema : 'a t) : 'b t =
   { value = schema.value
   ; schema_name = schema.schema_name
+  ; derived_name = schema.derived_name
+  ; dependencies = schema.dependencies
   ; description = schema.description
   ; tags = schema.tags
   }
 ;;
 
-let as_json schema : Yojson.Safe.t t =
-  { value = schema.value
-  ; schema_name = schema.schema_name
-  ; description = schema.description
-  ; tags = schema.tags
-  }
-;;
+let contramap (schema : 'a t) ~f:(_ : 'b -> 'a) : 'b t = reindex schema
+let as_json schema : Yojson.Safe.t t = reindex schema
 
 type string_format =
   [ `Binary
@@ -106,10 +125,7 @@ type number_format =
 let any : Yojson.Safe.t t = create (`Bool true)
 let never : Yojson.Safe.t t = create (`Bool false)
 let null : unit t = create (`Assoc [ "type", `String "null" ])
-let to_yojson schema = schema.value
-let to_yojson_for_typescript schema = Json_schema_typescript_export.schema schema.value
 let pack schema = Pack schema
-let to_yojson_packed (Pack schema) = to_yojson schema
 
 let rec normalize : Yojson.Safe.t -> Yojson.Safe.t = function
   | `Assoc fields ->
@@ -123,11 +139,6 @@ let rec normalize : Yojson.Safe.t -> Yojson.Safe.t = function
 [@@warning "-11"]
 ;;
 
-let equal (left : 'a t) (right : 'b t) =
-  Yojson.Safe.equal (normalize left.value) (normalize right.value)
-;;
-
-let equal_packed (Pack left) (Pack right) = equal left right
 let field name map = Option.map ~f:(fun value -> name, map value)
 
 let unwrap = function
@@ -253,6 +264,157 @@ let prepare_object fields =
   match values with
   | [ `Assoc fields ] -> attach_definitions definitions fields
   | _ -> assert false
+;;
+
+(* Keep the body and its transitive bindings separate until the target
+   document is known. Only opted-in roots turn into references on embedding. *)
+let local_ref name = `Assoc [ "$ref", `String ("#/$defs/" ^ name) ]
+
+let exported_name schema =
+  match schema.derived_name with
+  | None -> None
+  | Some _ -> schema.schema_name
+;;
+
+let fragment schema =
+  match exported_name schema with
+  | Some name -> local_ref name
+  | None -> schema.value
+;;
+
+let packed_fragment (Pack schema) = fragment schema
+
+let add_binding bindings name value =
+  match Map.find bindings name with
+  | None -> Ok (Map.set bindings ~key:name ~data:value)
+  | Some existing
+    when phys_equal existing value
+         || Yojson.Safe.equal (normalize existing) (normalize value) -> Ok bindings
+  | Some _ -> Error ("conflicting named schema " ^ name)
+;;
+
+let with_bindings schema dependencies =
+  let open Result.Let_syntax in
+  match schema.value with
+  | `Assoc fields
+    when (Option.is_some schema.derived_name || not (Map.is_empty dependencies))
+         && Option.is_none (member fields "$id") ->
+    (match member fields "$defs" with
+     | Some (`Assoc entries) ->
+       (* The DSL may already have hoisted unscoped local definitions.
+          All names share one namespace in the resulting document. *)
+       let%map dependencies =
+         List.fold_result entries ~init:dependencies ~f:(fun bindings (name, value) ->
+           add_binding bindings name value)
+       in
+       { schema with
+         dependencies
+       ; value = `Assoc (List.Assoc.remove fields "$defs" ~equal:String.equal)
+       }
+     | _ -> Ok { schema with dependencies })
+  | _ -> Ok { schema with dependencies }
+;;
+
+let named name schema =
+  if
+    String.is_empty name
+    || (not (Char.is_uppercase name.[0]))
+    || not (String.for_all name ~f:(fun c -> Char.is_alphanum c || Char.equal c '_'))
+  then
+    raise
+      (Invalid_schema
+         (Printf.sprintf "invalid schema name %S (expected [A-Z][A-Za-z0-9_]*)" name));
+  let same_name = Option.equal String.equal schema.derived_name (Some name) in
+  let schema = { schema with schema_name = Some name; derived_name = Some name } in
+  let schema = with_bindings schema schema.dependencies |> unwrap in
+  if (not same_name) && Map.mem schema.dependencies name then
+    raise (Invalid_schema ("conflicting named schema " ^ name));
+  schema
+;;
+
+let collect children schema =
+  let open Result.Let_syntax in
+  let%bind dependencies =
+    List.fold_result children ~init:schema.dependencies ~f:(fun bindings (Pack child) ->
+      let%bind bindings =
+        Map.fold child.dependencies ~init:(Ok bindings) ~f:(fun ~key ~data result ->
+          let%bind bindings = result in
+          add_binding bindings key data)
+      in
+      match exported_name child with
+      | None -> Ok bindings
+      | Some name -> add_binding bindings name child.value)
+  in
+  with_bindings schema dependencies
+;;
+
+let assembled children value = collect children (create value) |> unwrap
+
+let to_yojson schema =
+  if Map.is_empty schema.dependencies then
+    schema.value
+  else (
+    let definitions = Map.to_alist schema.dependencies in
+    let body =
+      match schema.derived_name with
+      | Some name when Map.mem schema.dependencies name -> local_ref name
+      | _ -> schema.value
+    in
+    match body with
+    | `Assoc fields -> attach_definitions definitions fields
+    | _ -> attach_definitions definitions [ "allOf", `List [ body ] ])
+;;
+
+let to_yojson_packed (Pack schema) = to_yojson schema
+
+let to_yojson_for_typescript schema =
+  Json_schema_typescript_export.schema
+    ?name:schema.derived_name
+    ~named:(Map.keys schema.dependencies)
+    (to_yojson schema)
+;;
+
+let equal (left : 'a t) (right : 'b t) =
+  Yojson.Safe.equal (normalize (to_yojson left)) (normalize (to_yojson right))
+;;
+
+let equal_packed (Pack left) (Pack right) = equal left right
+
+let openapi_parts (Pack schema) =
+  let rec rewrite = function
+    | `Assoc fields when Option.is_none (member fields "$id") ->
+      `Assoc
+        (List.map fields ~f:(fun (key, value) ->
+           let value =
+             match value with
+             | `String reference when String.equal key "$ref" ->
+               (match String.chop_prefix reference ~prefix:"#/$defs/" with
+                | Some name when Map.mem schema.dependencies name ->
+                  `String ("#/components/schemas/" ^ name)
+                | _ -> value)
+             | `Assoc entries when List.mem schema_maps key ~equal:String.equal ->
+               `Assoc (List.map entries ~f:(fun (name, child) -> name, rewrite child))
+             | `List items when List.mem schema_lists key ~equal:String.equal ->
+               `List (List.map items ~f:rewrite)
+             | _ when List.mem schema_values key ~equal:String.equal -> rewrite value
+             | _ -> value
+           in
+           key, value))
+    | value -> value
+  in
+  if Map.is_empty schema.dependencies then
+    Pack schema, []
+  else (
+    let component value = pack (create (rewrite value)) in
+    ( component schema.value
+    , List.filter_map (Map.to_alist schema.dependencies) ~f:(fun (name, value) ->
+        if
+          Option.equal String.equal schema.derived_name (Some name)
+          && Option.equal String.equal schema.schema_name (Some name)
+        then
+          None
+        else
+          Some (name, component value)) ))
 ;;
 
 let string_format_name : string_format -> string = function
@@ -651,24 +813,28 @@ let checked_array
     | Some [] -> Error "prefixItems must not be empty"
     | _ -> Ok ()
   in
-  let%map value =
+  let%bind value =
     prepare_object
       (List.filter_opt
          [ Some ("type", `String "array")
-         ; Some ("items", items.value)
+         ; Some ("items", fragment items)
          ; field "minItems" (fun value -> `Int value) min_items
          ; field "maxItems" (fun value -> `Int value) max_items
          ; field
              "prefixItems"
-             (fun schemas -> `List (List.map schemas ~f:to_yojson))
+             (fun schemas -> `List (List.map schemas ~f:fragment))
              prefix_items
          ; field "uniqueItems" (fun value -> `Bool value) unique_items
-         ; field "contains" to_yojson contains
+         ; field "contains" fragment contains
          ; field "minContains" (fun value -> `Int value) min_contains
          ; field "maxContains" (fun value -> `Int value) max_contains
          ])
   in
-  (create value : 'a array t)
+  collect
+    (pack items
+     :: List.map (Option.value prefix_items ~default:[] @ Option.to_list contains) ~f:pack
+    )
+    (create value : 'a array t)
 ;;
 
 let checked_list
@@ -695,15 +861,17 @@ let checked_list
       ~items
       ()
   in
-  (create schema.value : 'a list t)
+  (reindex schema : 'a list t)
 ;;
 
 let dictionary ~values : (string * 'a) list t =
-  create (`Assoc [ "type", `String "object"; "additionalProperties", values.value ])
+  assembled
+    [ pack values ]
+    (`Assoc [ "type", `String "object"; "additionalProperties", fragment values ])
 ;;
 
 let nullable schema =
-  let value = schema.value in
+  let value = fragment schema in
   let null = null.value in
   let nullable_value schema =
     let constraints_allow_null =
@@ -769,22 +937,13 @@ let nullable schema =
          | _ -> `Assoc [ "anyOf", `List [ schema; null ] ])
       | _ -> `Assoc [ "anyOf", `List [ schema; null ] ])
   in
-  create (nullable_value value)
+  assembled [ pack schema ] (nullable_value value)
 ;;
 
 module Deriver = struct
   type polymorphic = { schema : 'a. 'a t }
 
-  let polymorphic (Pack schema) =
-    { schema =
-        { value = schema.value
-        ; schema_name = schema.schema_name
-        ; description = schema.description
-        ; tags = schema.tags
-        }
-    }
-  ;;
-
+  let polymorphic (Pack schema) = { schema = { schema with value = schema.value } }
   let any = create (`Bool true)
 
   type schema_type =
@@ -811,26 +970,61 @@ module Deriver = struct
     | String -> "string"
   ;;
 
-  let packed_schema (Pack schema) = to_yojson schema
+  let openapi_parts = openapi_parts
 
   let type_schema schema_type : 'a t =
     create (`Assoc [ "type", `String (type_name schema_type) ])
   ;;
 
   let const_string value : 'a t = create (`Assoc [ "const", `String value ])
-  let type_ref name : 'a t = create (`Assoc [ "$ref", `String ("#/$defs/" ^ name) ])
+  let type_ref name : 'a t = create (local_ref name)
+  let named = named
+
+  let reference ~manual schema =
+    match
+      if manual then
+        schema.schema_name
+      else
+        exported_name schema
+    with
+    | None -> schema
+    | Some name ->
+      let dependencies = add_binding schema.dependencies name schema.value |> unwrap in
+      { (type_ref name) with dependencies }
+  ;;
+
+  let named_group ~root ~definitions =
+    let bodies =
+      List.map definitions ~f:(fun (name, Pack schema) -> name, schema.value)
+    in
+    let value =
+      match List.Assoc.find bodies root ~equal:String.equal with
+      | Some value -> value
+      | None -> raise (Invalid_schema ("missing schema for " ^ root))
+    in
+    let schema = assembled (List.map definitions ~f:snd) value in
+    let dependencies =
+      List.fold bodies ~init:schema.dependencies ~f:(fun bindings (name, body) ->
+        if Map.mem bindings name then
+          raise (Invalid_schema ("conflicting named schema " ^ name));
+        Map.set bindings ~key:name ~data:body)
+    in
+    { schema with dependencies; derived_name = Some root; schema_name = Some root }
+  ;;
 
   let array ~items : 'a t =
-    create (`Assoc [ "type", `String "array"; "items", packed_schema items ])
+    assembled
+      [ items ]
+      (`Assoc [ "type", `String "array"; "items", packed_fragment items ])
   ;;
 
   let tuple items : 'a t =
-    let items = List.map items ~f:packed_schema in
     let length = List.length items in
-    create
+    assembled
+      items
       (`Assoc
           [ "type", `String "array"
-          ; "prefixItems", `List items
+          ; "prefixItems", `List (List.map items ~f:packed_fragment)
           ; "unevaluatedItems", `Bool false
           ; "minItems", `Int length
           ; "maxItems", `Int length
@@ -838,24 +1032,26 @@ module Deriver = struct
   ;;
 
   let any_of schemas : 'a t =
-    create (`Assoc [ "anyOf", `List (List.map schemas ~f:packed_schema) ])
+    assembled schemas (`Assoc [ "anyOf", `List (List.map schemas ~f:packed_fragment) ])
   ;;
 
   let one_of schemas : 'a t =
-    create (`Assoc [ "oneOf", `List (List.map schemas ~f:packed_schema) ])
+    assembled schemas (`Assoc [ "oneOf", `List (List.map schemas ~f:packed_fragment) ])
   ;;
 
   let record ~properties ~required ~additional_properties : 'a t =
+    let children = List.map properties ~f:snd in
     let properties =
-      List.map properties ~f:(fun (name, schema) -> name, packed_schema schema)
+      List.map properties ~f:(fun (name, schema) -> name, packed_fragment schema)
     in
-    let additional_properties =
+    let additional_properties, children =
       match additional_properties with
-      | Allow -> `Bool true
-      | Deny -> `Bool false
-      | Schema schema -> packed_schema schema
+      | Allow -> `Bool true, children
+      | Deny -> `Bool false, children
+      | Schema schema -> packed_fragment schema, schema :: children
     in
-    create
+    assembled
+      children
       (`Assoc
           [ "type", `String "object"
           ; "properties", `Assoc properties
@@ -874,18 +1070,25 @@ module Deriver = struct
 
   let root_ref ~root ~definitions : 'a t =
     let definitions = merge_definitions [] definitions in
-    create
-      (`Assoc
-          [ ( "$defs"
-            , `Assoc
-                (List.map definitions ~f:(fun (name, schema) ->
-                   name, packed_schema schema)) )
-          ; "$ref", `String ("#/$defs/" ^ root)
-          ])
+    let fields =
+      [ ( "$defs"
+        , `Assoc
+            (List.map definitions ~f:(fun (name, schema) -> name, to_yojson_packed schema))
+        )
+      ; "$ref", `String ("#/$defs/" ^ root)
+      ]
+    in
+    (* An anonymous recursive group has its own resource scope. Keep references
+       to opted-in children resolvable within that scope. *)
+    if List.exists definitions ~f:(fun (_, Pack s) -> not (Map.is_empty s.dependencies))
+    then
+      create (prepare_object fields |> unwrap)
+    else
+      create (`Assoc fields)
   ;;
 
-  let definitions schema =
-    match schema.value with
+  let local_definitions value =
+    match value with
     | `Assoc fields ->
       (match List.Assoc.find fields "$defs" ~equal:String.equal with
        | Some (`Assoc definitions) ->
@@ -894,31 +1097,46 @@ module Deriver = struct
     | _ -> []
   ;;
 
-  let without_definitions schema =
-    map_value schema ~f:(function
-      | `Assoc fields ->
-        `Assoc (List.filter fields ~f:(fun (name, _) -> not (String.equal name "$defs")))
-      | value -> value)
-  ;;
+  let definitions schema = local_definitions (to_yojson schema)
 
-  let with_definitions extra schema =
-    let definitions = merge_definitions (definitions schema) extra in
-    if List.is_empty definitions then
-      schema
-    else
-      map_value (without_definitions schema) ~f:(function
+  let without_definitions schema =
+    map_value
+      { schema with dependencies = Map.empty (module String) }
+      ~f:(function
         | `Assoc fields ->
           `Assoc
-            (( "$defs"
-             , `Assoc
-                 (List.map definitions ~f:(fun (name, schema) ->
-                    name, packed_schema schema)) )
-             :: fields)
+            (List.filter fields ~f:(fun (name, _) -> not (String.equal name "$defs")))
         | value -> value)
   ;;
 
+  let with_definitions extra schema =
+    let definitions = merge_definitions (local_definitions schema.value) extra in
+    if List.is_empty definitions then
+      schema
+    else (
+      let schema =
+        map_value schema ~f:(function
+          | `Assoc fields ->
+            let entries =
+              List.map definitions ~f:(fun (name, Pack schema) ->
+                let value =
+                  if Option.equal String.equal (exported_name schema) (Some name) then
+                    schema.value
+                  else
+                    fragment schema
+                in
+                name, value)
+            in
+            `Assoc
+              (("$defs", `Assoc entries)
+               :: List.Assoc.remove fields "$defs" ~equal:String.equal)
+          | value -> value)
+      in
+      collect (List.map definitions ~f:snd) schema |> unwrap)
+  ;;
+
   let with_id id schema =
-    if List.is_empty (definitions schema) then
+    if List.is_empty (local_definitions schema.value) then
       schema
     else
       map_value schema ~f:(function
@@ -1171,21 +1389,21 @@ let compose keyword schemas =
   if List.is_empty schemas then
     Error (keyword ^ " must not be empty")
   else (
-    let%map value = prepare_object [ keyword, `List schemas ] in
-    create value)
+    let%bind value = prepare_object [ keyword, `List (List.map schemas ~f:fragment) ] in
+    collect (List.map schemas ~f:pack) (create value))
 ;;
 
-let checked_all_of schemas = compose "allOf" (List.map schemas ~f:to_yojson)
+let checked_all_of schemas = compose "allOf" schemas
 let all_of schemas = checked_all_of schemas |> unwrap
-let checked_any_of schemas = compose "anyOf" (List.map schemas ~f:to_yojson)
+let checked_any_of schemas = compose "anyOf" schemas
 let any_of schemas = checked_any_of schemas |> unwrap
-let checked_one_of schemas = compose "oneOf" (List.map schemas ~f:to_yojson)
+let checked_one_of schemas = compose "oneOf" schemas
 let one_of schemas = checked_one_of schemas |> unwrap
 
 let checked_not schema =
   let open Result.Let_syntax in
-  let%map value = prepare_object [ "not", schema.value ] in
-  (create value : Yojson.Safe.t t)
+  let%bind value = prepare_object [ "not", fragment schema ] in
+  collect [ pack schema ] (create value : Yojson.Safe.t t)
 ;;
 
 let not_ schema = checked_not schema |> unwrap
@@ -1206,15 +1424,20 @@ let constrain schema fields =
   map_value schema ~f:(fun _ -> value)
 ;;
 
-let checked_with_not ~schema:excluded schema = constrain schema [ "not", excluded.value ]
+let checked_with_not ~schema:excluded schema =
+  let open Result.Let_syntax in
+  let%bind result = constrain schema [ "not", fragment excluded ] in
+  collect [ pack excluded ] result
+;;
+
 let with_not ~schema:excluded schema = checked_with_not ~schema:excluded schema |> unwrap
 
 let checked_if_then_else ~if_ ~then_ ~else_ =
   let open Result.Let_syntax in
-  let%map value =
-    prepare_object [ "if", if_.value; "then", then_.value; "else", else_.value ]
+  let%bind value =
+    prepare_object [ "if", fragment if_; "then", fragment then_; "else", fragment else_ ]
   in
-  create value
+  collect [ pack if_; pack then_; pack else_ ] (create value)
 ;;
 
 let if_then_else ~if_ ~then_ ~else_ = checked_if_then_else ~if_ ~then_ ~else_ |> unwrap
@@ -1253,7 +1476,7 @@ let object_constraints
       validate_unique_names "dependentRequired" required)
   in
   let schemas entries =
-    `Assoc (List.map entries ~f:(fun (name, schema) -> name, to_yojson_packed schema))
+    `Assoc (List.map entries ~f:(fun (name, schema) -> name, packed_fragment schema))
   in
   let non_empty name entries f =
     if List.is_empty entries then
@@ -1261,17 +1484,22 @@ let object_constraints
     else
       Some (name, f entries)
   in
-  List.filter_opt
-    [ field "propertyNames" to_yojson property_names
-    ; non_empty "patternProperties" pattern_properties schemas
-    ; field "minProperties" (fun value -> `Int value) min_properties
-    ; field "maxProperties" (fun value -> `Int value) max_properties
-    ; non_empty "dependentRequired" dependent_required (fun entries ->
-        `Assoc
-          (List.map entries ~f:(fun (name, required) ->
-             name, `List (List.map required ~f:(fun value -> `String value)))))
-    ; non_empty "dependentSchemas" dependent_schemas schemas
-    ]
+  let children =
+    List.map (pattern_properties @ dependent_schemas) ~f:snd
+    @ List.map (Option.to_list property_names) ~f:pack
+  in
+  ( children
+  , List.filter_opt
+      [ field "propertyNames" fragment property_names
+      ; non_empty "patternProperties" pattern_properties schemas
+      ; field "minProperties" (fun value -> `Int value) min_properties
+      ; field "maxProperties" (fun value -> `Int value) max_properties
+      ; non_empty "dependentRequired" dependent_required (fun entries ->
+          `Assoc
+            (List.map entries ~f:(fun (name, required) ->
+               name, `List (List.map required ~f:(fun value -> `String value)))))
+      ; non_empty "dependentSchemas" dependent_schemas schemas
+      ] )
 ;;
 
 let checked_object
@@ -1289,7 +1517,7 @@ let checked_object
   let open Result.Let_syntax in
   let%bind () = validate_unique_names "properties" (List.map properties ~f:fst) in
   let%bind () = validate_unique_names "required" required in
-  let%bind constraints =
+  let%bind children, constraints =
     object_constraints
       ?property_names
       ?pattern_properties
@@ -1299,25 +1527,25 @@ let checked_object
       ?dependent_schemas
       ()
   in
-  let additional_properties =
+  let additional_properties, children =
     match additional_properties with
-    | Allow -> `Bool true
-    | Deny -> `Bool false
-    | Schema schema -> to_yojson_packed schema
+    | Allow -> `Bool true, children
+    | Deny -> `Bool false, children
+    | Schema schema -> packed_fragment schema, schema :: children
   in
-  let%map value =
+  let%bind value =
     prepare_object
       ([ "type", `String "object"
        ; ( "properties"
          , `Assoc
-             (List.map properties ~f:(fun (name, schema) -> name, to_yojson_packed schema))
+             (List.map properties ~f:(fun (name, schema) -> name, packed_fragment schema))
          )
        ; "required", `List (List.map required ~f:(fun name -> `String name))
        ; "additionalProperties", additional_properties
        ]
        @ constraints)
   in
-  (create value : Yojson.Safe.t t)
+  collect (List.map properties ~f:snd @ children) (create value : Yojson.Safe.t t)
 ;;
 
 let object_
@@ -1361,7 +1589,7 @@ let checked_with_dictionary_constraints
       pattern_properties
       ~f:(List.map ~f:(fun (name, schema) -> name, pack schema))
   in
-  let%bind constraints =
+  let%bind children, constraints =
     object_constraints
       ?property_names
       ?pattern_properties
@@ -1373,8 +1601,9 @@ let checked_with_dictionary_constraints
   in
   if List.is_empty constraints then
     Ok schema
-  else
-    constrain schema constraints
+  else (
+    let%bind result = constrain schema constraints in
+    collect children result)
 ;;
 
 let with_dictionary_constraints

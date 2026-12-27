@@ -68,6 +68,10 @@ let create_typed_value ~loc type_decl schema =
     [%stri include [%m module_]])
 ;;
 
+let export_name (config : Attrs.config) name =
+  Option.value (List.assoc_opt name config.names) ~default:name
+;;
+
 let rec schema_of_core_type ~(config : Attrs.config) ?(recursive_types = []) core_type =
   let loc = core_type.ptyp_loc in
   let schema, is_rec =
@@ -113,14 +117,23 @@ let rec schema_of_core_type ~(config : Attrs.config) ?(recursive_types = []) cor
        | Ptyp_constr (id, _) ->
          (match id.txt with
           | Lident name when List.mem name recursive_types ->
-            Schema.type_ref ~loc name, true
+            Schema.type_ref ~loc (export_name config name), true
           | _ ->
             let schema = type_constr_conv ~loc id ~f:(fun s -> s ^ "_jsonschema") [] in
-            ( [%expr
-                Typed_endpoint.Json_schema.Deriver.with_id
-                  [%e schema_id ~namespace:config.schema_namespace ~loc]
-                  [%e schema]]
-            , false ))
+            let schema =
+              match config.names with
+              | [] ->
+                [%expr
+                  Typed_endpoint.Json_schema.Deriver.reference
+                    ~manual:false
+                    (Typed_endpoint.Json_schema.Deriver.with_id
+                       [%e schema_id ~namespace:config.schema_namespace ~loc]
+                       [%e schema])]
+              | _ ->
+                [%expr
+                  Typed_endpoint.Json_schema.Deriver.reference ~manual:true [%e schema]]
+            in
+            schema, false)
        | Ptyp_tuple types ->
          let results = List.map (schema_of_core_type ~config ~recursive_types) types in
          let ts = List.map fst results in
@@ -367,40 +380,6 @@ let schema_of_type_decl ~loc ~(config : Attrs.config) ~recursive_types type_decl
     type_name, [%expr [%ocaml.error [%e estring ~loc msg]]], false
 ;;
 
-let apply_defs ~loc = function
-  | `Rec (primary, defs) ->
-    let edv = evar ~loc "ppx_eds" in
-    let vname name = "ppx_body_" ^ name in
-    let pairs_expr =
-      elist
-        ~loc
-        (List.map
-           (fun (name, _) ->
-              [%expr
-                [%e estring ~loc name]
-              , Typed_endpoint.Json_schema.pack [%e evar ~loc (vname name)]])
-           defs)
-    in
-    let base_expr =
-      [%expr
-        Typed_endpoint.Json_schema.Deriver.root_ref
-          ~root:[%e estring ~loc primary]
-          ~definitions:([%e pairs_expr] @ ![%e edv])]
-    in
-    List.fold_right
-      (fun (name, s) acc ->
-         [%expr
-           let [%p ppat_var ~loc { txt = vname name; loc }] = [%e s] in
-           [%e acc]])
-      defs
-      base_expr
-  | `NonRec schema ->
-    let edv = evar ~loc "ppx_eds" in
-    [%expr
-      let ppx_result = [%e schema] in
-      Typed_endpoint.Json_schema.Deriver.with_definitions ![%e edv] ppx_result]
-;;
-
 let record_fields enabled type_decls ~f =
   if Option.value enabled ~default:false then
     List.concat_map
@@ -448,120 +427,122 @@ let field_structure td field =
   [%stri let[@warning "-32"] [%p ppat_var ~loc name] = ([%e body] : [%t type_])]
 ;;
 
-let str_schema ~ctxt ast removed_tuple_flag flag_ocaml_doc strict no_yojson =
+let configure ~ctxt ast removed_tuple_flag ocaml_doc strict no_yojson ~named ~qualified =
+  Attrs.configure
+    ~loc:(Expansion_context.Deriver.derived_item_loc ctxt)
+    (snd ast)
+    removed_tuple_flag
+    ocaml_doc
+    strict
+    no_yojson
+    ~named
+    ~qualified
+    (Expansion_context.Deriver.code_path ctxt)
+;;
+
+let str_type_decl
+      ~ctxt
+      ast
+      removed_tuple_flag
+      flag_ocaml_doc
+      strict
+      no_yojson
+      fields
+      named
+      qualified
+  =
   let loc = Expansion_context.Deriver.derived_item_loc ctxt in
   let config =
-    Attrs.configure
-      ~loc
-      (snd ast)
+    configure
+      ~ctxt
+      ast
       removed_tuple_flag
       flag_ocaml_doc
       strict
       no_yojson
-      (Code_path.fully_qualified_path (Expansion_context.Deriver.code_path ctxt))
+      ~named
+      ~qualified
   in
-  let rec_flag, type_decls = ast in
-  let type_decls = List.map name_type_params_in_td type_decls in
-  match rec_flag, type_decls with
-  | rec_flag, [ type_decl ] ->
-    let type_name = type_decl.ptype_name.txt in
-    let recursive_types =
-      match rec_flag with
-      | Recursive -> [ type_name ]
-      | Nonrecursive -> []
-    in
-    let _, raw_schema, is_rec =
-      schema_of_type_decl ~loc ~config ~recursive_types type_decl
-    in
-    let raw_schema =
-      Schema.Annotation.type_declaration
-        ~loc
-        ~ocaml_doc:config.ocaml_doc
-        type_decl
-        raw_schema
-    in
+  let rec_flag, declarations = ast in
+  let declarations = List.map name_type_params_in_td declarations in
+  let recursive_types =
+    match rec_flag with
+    | Recursive -> List.map (fun td -> td.ptype_name.txt) declarations
+    | Nonrecursive -> []
+  in
+  let bodies =
+    List.map
+      (fun td ->
+         let name, raw, is_rec = schema_of_type_decl ~loc ~config ~recursive_types td in
+         let raw =
+           Schema.Annotation.type_declaration
+             ~loc:td.ptype_loc
+             ~ocaml_doc:config.ocaml_doc
+             td
+             raw
+         in
+         td, export_name config name, raw, is_rec)
+      declarations
+  in
+  let recursive = List.exists (fun (_, _, _, is_rec) -> is_rec) bodies in
+  let definitions =
+    List.map
+      (fun (_, name, raw, _) -> [%expr [%e estring ~loc name], [%e Schema.pack ~loc raw]])
+      bodies
+  in
+  let binding (td, name, raw, _) =
+    let name = estring ~loc name in
     let schema =
-      if is_rec then
+      match config.names, recursive with
+      | [], false ->
+        [%expr Typed_endpoint.Json_schema.Deriver.with_definitions [] [%e raw]]
+      | [], true ->
+        let id_loc =
+          if List.length declarations = 1 then
+            loc
+          else
+            td.ptype_loc
+        in
         [%expr
-          let ppx_eds = ref [] in
           Typed_endpoint.Json_schema.Deriver.with_id
-            [%e schema_id ~namespace:config.schema_namespace ~loc]
-            [%e apply_defs ~loc (`Rec (type_name, [ type_name, raw_schema ]))]]
-      else
+            [%e schema_id ~namespace:config.schema_namespace ~loc:id_loc]
+            (Typed_endpoint.Json_schema.Deriver.root_ref
+               ~root:[%e name]
+               ~definitions:[%e elist ~loc definitions])]
+      | _, false -> [%expr Typed_endpoint.Json_schema.Deriver.named [%e name] [%e raw]]
+      | _, true ->
         [%expr
-          let ppx_eds = ref [] in
-          [%e apply_defs ~loc (`NonRec raw_schema)]]
+          Typed_endpoint.Json_schema.Deriver.named_group
+            ~root:[%e name]
+            ~definitions:[%e elist ~loc definitions]]
     in
-    [ create_typed_value ~loc type_decl schema ]
-  | rec_flag, type_decls when List.length type_decls > 1 ->
-    let recursive_types =
-      match rec_flag with
-      | Recursive -> List.map (fun td -> td.ptype_name.txt) type_decls
-      | Nonrecursive -> []
-    in
-    let raw_results =
-      List.map
-        (fun td ->
-           let name, raw, is_rec = schema_of_type_decl ~loc ~config ~recursive_types td in
-           let raw =
-             Schema.Annotation.type_declaration
-               ~loc:td.ptype_loc
-               ~ocaml_doc:config.ocaml_doc
-               td
-               raw
-           in
-           name, raw, is_rec)
-        type_decls
-    in
-    let any_recursive = List.exists (fun (_, _, is_rec) -> is_rec) raw_results in
-    if any_recursive then
-      List.map
-        (fun (name, _, _) ->
-           let td =
-             List.find (fun td -> String.equal td.ptype_name.txt name) type_decls
-           in
-           let defs = List.map (fun (name, raw, _) -> name, raw) raw_results in
-           let schema =
-             [%expr
-               let ppx_eds = ref [] in
-               Typed_endpoint.Json_schema.Deriver.with_id
-                 [%e schema_id ~namespace:config.schema_namespace ~loc:td.ptype_loc]
-                 [%e apply_defs ~loc (`Rec (name, defs))]]
-           in
-           create_typed_value ~loc td schema)
-        raw_results
-    else
-      List.map
-        (fun (name, raw, _) ->
-           let td =
-             List.find (fun td -> String.equal td.ptype_name.txt name) type_decls
-           in
-           let schema =
-             [%expr
-               let ppx_eds = ref [] in
-               [%e apply_defs ~loc (`NonRec raw)]]
-           in
-           create_typed_value ~loc td schema)
-        raw_results
-  | _, _ -> [%str [%ocaml.error "typed-endpoint-ppx: unsupported type"]]
+    create_typed_value ~loc td schema
+  in
+  List.map binding bodies @ record_fields fields (snd ast) ~f:field_structure
 ;;
 
-let str_type_decl ~ctxt ast removed_tuple_flag flag_ocaml_doc strict no_yojson fields =
-  str_schema ~ctxt ast removed_tuple_flag flag_ocaml_doc strict no_yojson
-  @ record_fields fields (snd ast) ~f:field_structure
-;;
-
-let sig_type_decl ~ctxt ast removed_tuple_flag flag_ocaml_doc strict no_yojson fields =
+let sig_type_decl
+      ~ctxt
+      ast
+      removed_tuple_flag
+      flag_ocaml_doc
+      strict
+      no_yojson
+      fields
+      named
+      qualified
+  =
   let loc = Expansion_context.Deriver.derived_item_loc ctxt in
   let _config =
-    Attrs.configure
-      ~loc
-      (snd ast)
+    configure
+      ~ctxt
+      ast
       removed_tuple_flag
       flag_ocaml_doc
       strict
       no_yojson
-      (Code_path.fully_qualified_path (Expansion_context.Deriver.code_path ctxt))
+      ~named
+      ~qualified
   in
   match snd ast with
   | _ :: _ as type_decls ->

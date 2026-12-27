@@ -281,7 +281,37 @@ let bindings state =
   Ok (names, List.rev order)
 ;;
 
-let schema root =
+(* The generator dereferences bare aliases and clones targets for $ref
+   siblings. An intersection keeps both aliases and use-site annotations
+   separate from the shared declaration. *)
+let wrap_reference fields =
+  match member fields "$ref" with
+  | None -> fields
+  | Some reference ->
+    let siblings = List.Assoc.remove fields "$ref" ~equal:String.equal in
+    let target = `Assoc [ "$ref", reference ] in
+    (match member siblings "allOf" with
+     | Some (`List values) ->
+       List.Assoc.add siblings "allOf" (`List (target :: values)) ~equal:String.equal
+     | _ -> ("allOf", `List [ target ]) :: siblings)
+;;
+
+let titled name = function
+  | `Assoc fields ->
+    let fields = List.Assoc.remove fields "title" ~equal:String.equal in
+    `Assoc (("title", `String name) :: wrap_reference fields)
+  | value -> value
+;;
+
+let schema ?name ~named root =
+  let named = Set.of_list (module String) named in
+  let root_path =
+    match name with
+    | Some name when Set.mem named name -> [ "$defs"; name ]
+    | _ -> []
+  in
+  let root_key = pointer root_path in
+  let is_root key = (not (List.is_empty root_path)) && String.equal key root_key in
   let%bind state = index root in
   let%bind names, definitions = bindings state in
   let rec convert ~standalone path =
@@ -330,7 +360,10 @@ let schema root =
                 with
                 | `String reference ->
                   let%map key = resolve state node reference in
-                  `String ("#/definitions/" ^ Map.find_exn names key)
+                  if is_root key then
+                    `String "#"
+                  else
+                    `String ("#/definitions/" ^ Map.find_exn names key)
                 | _ -> error path "$ref must be a string")
               else if List.mem maps name ~equal:String.equal then (
                 match
@@ -382,15 +415,33 @@ let schema root =
             in
             (name, value) :: output))
       in
-      `Assoc (List.rev fields)
+      let fields = List.rev fields in
+      (match member fields "$ref" with
+       | Some (`String reference)
+         when (not standalone)
+              && List.length fields > 1
+              && (String.equal reference "#"
+                  || Option.value_map
+                       (String.chop_prefix reference ~prefix:"#/definitions/")
+                       ~default:false
+                       ~f:(Set.mem named)) ->
+         `Assoc (wrap_reference (List.Assoc.remove fields "title" ~equal:String.equal))
+       | _ -> `Assoc fields)
     | _ -> assert false
   in
-  let%bind root = convert ~standalone:true [] in
+  let%bind root = convert ~standalone:true root_path in
+  let root = Option.value_map name ~default:root ~f:(fun name -> titled name root) in
   let%map definitions =
-    List.map definitions ~f:(fun (key, name) ->
+    List.filter_map definitions ~f:(fun (key, name) ->
       let node = Map.find_exn state.nodes key in
-      let%map value = convert ~standalone:true node.path in
-      name, value)
+      if is_root key then
+        None
+      else
+        Some
+          (let%map value = convert ~standalone:true node.path in
+           match node.path with
+           | [ "$defs"; binding ] when Set.mem named binding -> name, titled binding value
+           | _ -> name, value))
     |> Result.all
   in
   if List.is_empty definitions then

@@ -6,6 +6,7 @@ module String = Stdlib.String
 
 type config =
   { schema_namespace : string
+  ; names : (string * string) list
   ; ocaml_doc : bool
   ; strict : bool
   ; decoder_strict : bool option
@@ -307,6 +308,10 @@ let jsonschema_ld_title =
   string_attr "jsonschema.title" Attribute.Context.label_declaration
 ;;
 
+let jsonschema_td_schema_name =
+  string_attr "jsonschema.schema_name" Attribute.Context.type_declaration
+;;
+
 let jsonschema_td_title =
   string_attr "jsonschema.title" Attribute.Context.type_declaration
 ;;
@@ -432,7 +437,8 @@ let field_type (ld : label_declaration) =
 ;;
 
 let attributes =
-  [ Attribute.T jsonschema_td_allow_extra_fields
+  [ Attribute.T jsonschema_td_schema_name
+  ; Attribute.T jsonschema_td_allow_extra_fields
   ; Attribute.T jsonschema_cd_allow_extra_fields
   ; Attribute.T jsonschema_td_disallow_extra_fields
   ; Attribute.T jsonschema_cd_disallow_extra_fields
@@ -482,6 +488,66 @@ let resolve_additional_properties ~loc ~strict ~decoder_strict ~allow ~disallow 
   Option.value explicit ~default:(not strict)
 ;;
 
+let schema_names path ~named ~qualified declarations =
+  let pascal name =
+    String.split_on_char '_' name |> List.map String.capitalize_ascii |> String.concat ""
+  in
+  let qualified = Option.value qualified ~default:false in
+  let modules = Code_path.submodule_path path in
+  let modules =
+    if qualified then
+      Code_path.main_module_name path :: modules
+    else
+      modules
+  in
+  let default name =
+    let parts =
+      match modules, name with
+      | [], "t" -> [ Code_path.main_module_name path ]
+      | _, "t" -> modules
+      | _ -> modules @ [ name ]
+    in
+    String.concat "" (List.map pascal parts)
+  in
+  let declarations =
+    List.map (fun td -> td, Attribute.get jsonschema_td_schema_name td) declarations
+  in
+  let enabled =
+    Option.value
+      named
+      ~default:
+        (qualified || List.exists (fun (_, name) -> Option.is_some name) declarations)
+  in
+  if not enabled then
+    []
+  else
+    List.fold_left
+      (fun names (td, override) ->
+         let id = td.ptype_name.txt in
+         let name, loc =
+           match override with
+           | None -> default id, td.ptype_name.loc
+           | Some name -> name.txt, name.loc
+         in
+         if
+           String.length name = 0
+           || (not (Char.is_uppercase name.[0]))
+           || not (String.for_all (fun c -> Char.is_alphanum c || Char.equal c '_') name)
+         then
+           Location.raise_errorf
+             ~loc
+             "typed-endpoint-ppx: invalid schema name %S (expected [A-Z][A-Za-z0-9_]*, use [@@jsonschema.schema_name])"
+             name;
+         if List.exists (fun (_, other) -> String.equal name other) names then
+           Location.raise_errorf
+             ~loc
+             "typed-endpoint-ppx: duplicate schema name %S in type group"
+             name;
+         (id, name) :: names)
+      []
+      declarations
+;;
+
 let configure
       ~loc
       type_declarations
@@ -489,7 +555,9 @@ let configure
       ocaml_doc
       strict
       no_yojson
-      schema_namespace
+      ~named
+      ~qualified
+      path
   =
   validate_annotations type_declarations;
   if removed_tuple_flag then
@@ -540,7 +608,12 @@ let configure
     end
   in
   List.iter visitor#type_declaration type_declarations;
-  { schema_namespace; ocaml_doc; strict; decoder_strict }
+  { schema_namespace = Code_path.fully_qualified_path path
+  ; names = schema_names path ~named ~qualified type_declarations
+  ; ocaml_doc
+  ; strict
+  ; decoder_strict
+  }
 ;;
 
 let args () =
@@ -551,5 +624,7 @@ let args () =
     +> flag "ocaml_doc"
     +> arg "strict" (ebool __)
     +> arg "no_yojson" (ebool __)
-    +> arg "fields" (ebool __))
+    +> arg "fields" (ebool __)
+    +> arg "named" (ebool __)
+    +> arg "qualified" (ebool __))
 ;;

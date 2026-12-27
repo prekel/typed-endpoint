@@ -90,6 +90,25 @@ end
       assert (not (String.is_substring a ~substring:"file://"));
       assert (String.is_substring a ~substring:"urn:typed-endpoint:schema:Portable.A");
       assert (String.is_substring a ~substring:"urn:typed-endpoint:schema:Portable.B");
+      let named_schema prefix =
+        let source = first ^ "/stable.ml" in
+        let output = first ^ "/named.ml" in
+        write
+          source
+          (prefix
+         ^ {|
+module Outer = struct
+  type t = { next : t option } [@@deriving yojson, jsonschema { named = true }]
+end
+|}
+          );
+        assert (run driver source output = 0);
+        read output
+      in
+      let named = named_schema "" in
+      assert (String.equal named (named_schema "\n\n"));
+      assert (String.is_substring named ~substring:"Outer");
+      assert (not (String.is_substring named ~substring:"urn:typed-endpoint:schema:"));
       let bad_source = first ^ "/bad.ml" in
       let bad_output = first ^ "/bad_output.ml" in
       let reject ?(kind = "--impl") fixture diagnostic =
@@ -149,6 +168,17 @@ end
               ~kind
               fixture
               "jsonschema requires yojson, to_yojson or of_yojson in the same type declaration group; add a codec deriver or use jsonschema { no_yojson = true }");
+        accept
+          ~kind
+          {|type t = int [@@jsonschema.schema_name "PublicId"] [@@deriving yojson, jsonschema { named = true }]|};
+        reject
+          ~kind
+          {|type t = int [@@jsonschema.schema_name "bad/name"] [@@deriving yojson, jsonschema { named = true }]|}
+          "invalid schema name";
+        reject
+          ~kind
+          {|type a = int [@@jsonschema.schema_name "B"] and b = string [@@deriving yojson, jsonschema { named = true }]|}
+          "duplicate schema name";
         reject ~kind {|type t = int [@@deriving jsonschema { no_yojson = 1 }]|} "Error";
         reject
           ~kind

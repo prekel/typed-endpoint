@@ -10,3 +10,14 @@ type node =
   ; next : node option
   }
 [@@deriving jsonschema { no_yojson = true }]
+
+(** The schema carries its export name across a compilation unit boundary. *)
+module Inventory : sig
+  type t = string [@@deriving yojson, jsonschema { named = true }]
+end
+
+(** This name is qualified by the compilation unit. *)
+type config = { enabled : bool } [@@deriving yojson, jsonschema { qualified = true }]
+
+(** A short name shared with a different declaration in another file. *)
+type settings = string [@@deriving yojson, jsonschema { named = true }]

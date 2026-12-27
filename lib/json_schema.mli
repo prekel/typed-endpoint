@@ -18,6 +18,18 @@ type 'a t
     raised by user-provided encoders propagate unchanged. *)
 exception Invalid_schema of string
 
+(** [named name schema] gives a handwritten or derived schema an export name.
+    The name must start with an uppercase ASCII letter and contain only ASCII
+    letters, digits and underscores. Invalid or conflicting names raise
+    {!Invalid_schema}.
+
+    The schema keeps its type index and wire representation. Embedding it
+    creates a reference and carries its dependencies into the parent.
+    OpenAPI uses the name for the component and {!to_yojson_for_typescript}
+    uses it for the exported type. Naming the same input twice yields
+    independent schemas, so callers may choose different public names. *)
+val named : string -> 'a t -> 'a t
+
 (** Adds or replaces optional OpenAPI documentation while preserving the OCaml
     type index and JSON Schema value. Omitted fields retain their previous values;
     empty descriptions and tag lists explicitly replace them. [schema_name]
@@ -26,10 +38,16 @@ exception Invalid_schema of string
     JSON Schema keywords and is not emitted by {!to_yojson}. It does not add
     runtime validation.
 
-    Settings belong to this schema root. Embedding a decorated schema as a
-    collection item or DTO field does not register its OpenAPI component by
-    itself. Constructors for a new wire type, such as {!list} or {!nullable},
-    start with empty OpenAPI metadata; decorate their result when needed. *)
+    A name supplied only here applies to the root by default. A DTO derived
+    with [jsonschema { named = true }] also references fields named this way.
+    Names assigned via {!named} or the PPX survive embedding in collections
+    and anonymous DTOs. New containers such as {!list} and {!nullable} have
+    their own anonymous root and retain the named dependencies.
+
+    Overriding a component name here does not rename the original standalone
+    schema or TypeScript root. Use the type attribute
+    [[@@jsonschema.schema_name "OrderState"]] to choose a name at derivation.
+    A schema name is independent of the resource URI supplied by [$id]. *)
 val with_openapi
   :  ?schema_name:string
   -> ?description:string
@@ -129,7 +147,8 @@ val equal_packed : packed -> packed -> bool
 (** Erases a schema's OCaml type index for heterogeneous schema collections. *)
 val pack : 'a t -> packed
 
-(** Returns the JSON representation used by OpenAPI rendering. *)
+(** Standalone schema. Named dependencies are collected transitively in
+    the root [$defs]. OpenAPI renders those bindings as components instead. *)
 val to_yojson : 'a t -> Yojson.Safe.t
 
 (** Exports a DTO schema for json-schema-to-typescript 16.0.0. Tuples use legacy
@@ -138,6 +157,8 @@ val to_yojson : 'a t -> Yojson.Safe.t
     general dialect conversion. The ordinary JSON Schema and OpenAPI output
     are unchanged. Only schema positions are rewritten; defaults and literals
     are preserved. Type parameters and unrestricted JSON remain [unknown].
+    For schemas named by {!named} or the PPX, titles carry the identifiers, aliases
+    retain their own definitions and recursive root references target [#].
 
     Returns an error for unresolved references, relative resource identifiers,
     dynamic or anchored scopes, and tuple closures that cannot be lowered
@@ -412,6 +433,21 @@ module Deriver : sig
 
   (** Builds a reference to a named definition beneath the schema root. *)
   val type_ref : string -> 'a t
+
+  (** Marks a derived type for reference by name wherever it is embedded. *)
+  val named : string -> 'a t -> 'a t
+
+  (** References a named dependency before applying use-site annotations.
+      [manual] also imports names supplied only by {!with_openapi}.
+      Anonymous schemas are embedded unchanged. *)
+  val reference : manual:bool -> 'a t -> 'a t
+
+  (** Binds all members of a recursive declaration group simultaneously. *)
+  val named_group : root:string -> definitions:(string * packed) list -> 'a t
+
+  (** Resolves derived bindings into a body and reusable OpenAPI components.
+      Local JSON Schema resources retain their own scope. *)
+  val openapi_parts : packed -> packed * (string * packed) list
 
   (** Builds a homogeneous array schema. *)
   val array : items:packed -> 'a t

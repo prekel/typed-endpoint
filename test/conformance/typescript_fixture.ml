@@ -2,6 +2,49 @@ open! Base
 open Typed_endpoint
 module S = Json_schema
 
+type status =
+  | Pending
+  | Running
+  | Done
+[@@deriving yojson, jsonschema { named = true }]
+
+type item =
+  { id : int
+  ; status : status
+  }
+[@@deriving yojson, jsonschema { named = true }]
+
+type state = status [@@deriving yojson, jsonschema { named = true }]
+
+module Warehouse = struct
+  module Part = struct
+    type t = string [@@deriving yojson, jsonschema { named = true }]
+  end
+end
+
+type shipment =
+  { item : item
+  ; state : state
+  ; parts : Warehouse.Part.t list
+  ; previous : status [@jsonschema.description "Previous state"] [@default Pending]
+  }
+[@@deriving yojson, jsonschema { named = true }]
+
+type branch = { leaves : leaf list }
+and leaf = { parent : branch option } [@@deriving yojson, jsonschema { named = true }]
+
+type chain = { next : chain option } [@@deriving yojson, jsonschema { named = true }]
+type 'a box = { payload : 'a } [@@deriving yojson, jsonschema { named = true }]
+type parcel = int box [@@deriving yojson, jsonschema { named = true }]
+
+module Code = struct
+  type t = string [@@deriving yojson, jsonschema { named = true }]
+
+  let t_jsonschema = S.string ~min_length:1 () |> S.named "PublicCode"
+end
+
+type config = { code : Code.t } [@@deriving yojson, jsonschema { qualified = true }]
+
 module Enum = struct
   type t =
     | A
@@ -149,7 +192,70 @@ let () =
       ~additional_properties:Deny
       ()
   in
-  [ wire
+  let item = { id = 1; status = Pending } in
+  let status = S.string ~enum:[ "Pending"; "Done" ] () |> S.named "StatusT" in
+  let job =
+    S.object_
+      ~properties:
+        [ "state", S.pack status; "previous", S.pack (S.named "TaskStatus" status) ]
+      ~required:[ "state"; "previous" ]
+      ~additional_properties:Deny
+      ()
+    |> S.named "ManualJob"
+  in
+  [ fixture
+      "StatusT"
+      status
+      ~accept:[ str "Pending"; str "Done" ]
+      ~reject:[ list [ str "Pending" ]; str "Other" ]
+  ; fixture
+      "ManualJob"
+      job
+      ~accept:[ obj [ "state", str "Done"; "previous", str "Pending" ] ]
+      ~reject:[ obj [ "state", list [ str "Done" ]; "previous", str "Pending" ] ]
+  ; wire
+      "TypescriptFixtureConfig"
+      config_jsonschema
+      config_to_yojson
+      config_of_yojson
+      [ { code = "x" } ]
+      ~reject:[ obj [ "code", str "" ] ]
+  ; wire
+      "Item"
+      item_jsonschema
+      item_to_yojson
+      item_of_yojson
+      [ item ]
+      ~reject:[ obj [ "id", int 1; "status", str "Pending" ] ]
+  ; wire
+      "Shipment"
+      shipment_jsonschema
+      shipment_to_yojson
+      shipment_of_yojson
+      [ { item; state = Done; parts = [ "part" ]; previous = Running } ]
+      ~reject:[ obj [] ]
+  ; wire
+      "Branch"
+      branch_jsonschema
+      branch_to_yojson
+      branch_of_yojson
+      [ { leaves = [ { parent = Some { leaves = [] } } ] } ]
+      ~reject:[ obj [ "leaves", list [ obj [] ] ] ]
+  ; wire
+      "Chain"
+      chain_jsonschema
+      chain_to_yojson
+      chain_of_yojson
+      [ { next = Some { next = None } } ]
+      ~reject:[ obj [ "next", int 1 ] ]
+  ; wire
+      "Parcel"
+      parcel_jsonschema
+      parcel_to_yojson
+      parcel_of_yojson
+      [ { payload = 4 } ]
+      ~reject:[ obj [] ]
+  ; wire
       "Nullary"
       Enum.t_jsonschema
       Enum.to_yojson

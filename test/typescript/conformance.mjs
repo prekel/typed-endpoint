@@ -16,7 +16,7 @@ const fixtures = JSON.parse(execFileSync('opam', [
   'exec', '--', 'dune', 'exec', '--root', '.',
   'test/conformance/typescript_fixture.exe',
 ], { cwd: root, encoding: 'utf8' }));
-const unavoidableUnknown = new Set(['Any', 'Generic', 'OpenRecord', 'BooleanRefs']);
+const unavoidableUnknown = new Set(['Any', 'Generic', 'Parcel', 'OpenRecord', 'BooleanRefs']);
 const files = [];
 const assignments = [];
 const commonValues = [null, true, false, 0, '', [], {}, ['A'], { value: 1 }];
@@ -66,7 +66,11 @@ for (const fixture of fixtures) {
   for (const value of [...commonValues, ...accept, ...reject]) {
     assert.equal(exportedValidator(value), originalValidator(value), `${name}: export changes validation of ${JSON.stringify(value)}`);
   }
-  const output = await compile(exported, name, { bannerComment: '' });
+  const output = await compile(exported, exported.title ? 'Fallback' : name, { bannerComment: '' });
+  if (name === 'Shipment') {
+    assert.match(output, /previous\?: Status;/);
+    assert.doesNotMatch(output, /Status\d+/);
+  }
   const source = ts.createSourceFile(`${name}.d.ts`, output, ts.ScriptTarget.Latest, true);
   const visit = node => {
     assert.notEqual(node.kind, ts.SyntaxKind.AnyKeyword, `${name}: generated any`);
@@ -83,7 +87,7 @@ for (const fixture of fixtures) {
 
 const wireFile = path.join(generated, 'wire.ts');
 writeFileSync(wireFile, `${assignments.join('\n')}\n`);
-files.push(wireFile, path.join(directory, 'assertions.ts'));
+files.push(wireFile, path.join(directory, 'assertions.ts'), path.join(directory, 'manual-imports.ts'));
 const program = ts.createProgram(files, {
   strict: true,
   noEmit: true,

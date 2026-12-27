@@ -1184,7 +1184,7 @@ let compile (groups : group list) : (Compiled.t, Compile_error.t list) Result.t 
   let security_schemes = Hashtbl.create (module String) in
   let errors = ref [] in
   let add_error error = errors := error :: !errors in
-  let register_schema schema =
+  let register_component schema =
     Option.iter schema.Schema.name ~f:(fun name ->
       if not (valid_component_name name) then
         add_error (Compile_error.Invalid_schema_name name)
@@ -1196,6 +1196,12 @@ let compile (groups : group list) : (Compiled.t, Compile_error.t list) Result.t 
         | Some existing ->
           if not (Schema.equal existing schema) then
             add_error (Compile_error.Conflicting_schema name)))
+  in
+  let register_schema schema =
+    let value, dependencies = Json_schema.Deriver.openapi_parts schema.Schema.value in
+    register_component { schema with value };
+    List.iter dependencies ~f:(fun (name, value) ->
+      register_component { Schema.value; name = Some name })
   in
   let register_scheme scheme =
     let name = scheme.Security.Scheme.name in

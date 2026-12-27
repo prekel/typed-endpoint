@@ -7,6 +7,7 @@
   binary_response_test
   content_type_test
   negotiation_test
+  named_schema_test
   query_representation_test
   json_schema_test
   json_schema_dsl_test

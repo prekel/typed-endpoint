@@ -6,4 +6,8 @@ open! Base
     resources into [definitions] and lowers tuple keywords at recognized
     schema positions. Returns a diagnostic for unresolved references or
     resource scopes that the conversion cannot preserve. *)
-val schema : Yojson.Safe.t -> (Yojson.Safe.t, string) Result.t
+val schema
+  :  ?name:string
+  -> named:string list
+  -> Yojson.Safe.t
+  -> (Yojson.Safe.t, string) Result.t

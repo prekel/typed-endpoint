@@ -1,3 +1,11 @@
+import type { Item, Status } from './.generated/Item.js';
+import type { StatusT } from './.generated/StatusT.js';
+import type { ManualJob, StatusT as JobStatus, TaskStatus } from './.generated/ManualJob.js';
+import type { TypescriptFixtureConfig, PublicCode } from './.generated/TypescriptFixtureConfig.js';
+import type { Shipment, State, WarehousePart } from './.generated/Shipment.js';
+import type { Branch, Leaf } from './.generated/Branch.js';
+import type { Parcel, Box } from './.generated/Parcel.js';
+import type { Chain } from './.generated/Chain.js';
 import type { Nullary } from './.generated/Nullary.js';
 import type { Payload } from './.generated/Payload.js';
 import type { Poly } from './.generated/Poly.js';
@@ -27,6 +35,22 @@ type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B 
 type Expect<T extends true> = T;
 
 type Checks = [
+  Expect<Equal<StatusT, 'Pending' | 'Done'>>,
+  Expect<Equal<JobStatus, StatusT>>,
+  Expect<Equal<TaskStatus, StatusT>>,
+  Expect<Equal<ManualJob, { state: JobStatus; previous: TaskStatus }>>,
+  Expect<Equal<PublicCode, string>>,
+  Expect<Equal<TypescriptFixtureConfig, { code: PublicCode }>>,
+  Expect<Equal<Item, { id: number; status: Status }>>,
+  Expect<Equal<Status, ['Pending'] | ['Running'] | ['Done']>>,
+  Expect<Equal<State, Status>>,
+  Expect<Equal<WarehousePart, string>>,
+  Expect<Equal<Shipment, { item: Item; state: State; parts: WarehousePart[]; previous?: Status }>>,
+  Expect<Equal<Parcel, Box>>,
+  Expect<Equal<Box['payload'], unknown>>,
+  Expect<Equal<Chain['next'], Chain | null>>,
+  Expect<Equal<Branch['leaves'], Leaf[]>>,
+  Expect<Equal<Leaf['parent'], Branch | null>>,
   Expect<Equal<Nullary, ['A'] | ['B']>>,
   Expect<Equal<Payload, ['empty'] | ['Value', number] | ['Pair', string, boolean] | ['Row', { name: string; count: number }]>>,
   Expect<Equal<Poly, ['A'] | ['Value', number] | ['Pair', string, boolean]>>,

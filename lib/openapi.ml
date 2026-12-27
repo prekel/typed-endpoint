@@ -12,7 +12,8 @@ let binary_schema = Json_schema.string ~format:`Binary () |> Json_schema.to_yojs
 let render_schema (schema : Contract.Schema.t) =
   match schema.name with
   | Some name -> schema_ref name
-  | None -> Json_schema.to_yojson_packed schema.value
+  | None ->
+    Json_schema.Deriver.openapi_parts schema.value |> fst |> Json_schema.to_yojson_packed
 ;;
 
 let json_content schema =
