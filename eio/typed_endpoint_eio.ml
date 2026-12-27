@@ -87,7 +87,13 @@ let query (request : req) name =
       None)
 ;;
 
-let header request name = Http.Header.get (Http.Request.headers request.request) name
+let header request name =
+  let headers = Http.Request.headers request.request in
+  if String.Caseless.equal name "accept" then
+    Http.Header.get_multi_concat headers name
+  else
+    Http.Header.get headers name
+;;
 
 let body_to_string ~max_bytes (request : req) =
   match request.body with
@@ -200,7 +206,7 @@ let server ?(middlewares = []) routes =
 
 module Request = struct
   let http request = request.request
-  let header request name = Http.Header.get (Http.Request.headers request.request) name
+  let header = header
 end
 
 module Response = struct

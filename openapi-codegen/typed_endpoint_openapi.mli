@@ -1,24 +1,37 @@
+(** OCaml source generation and validation for OpenAPI JSON documents.
+
+    Generation returns filenames and source text. Callers choose where and how
+    to write the files. *)
+
 open! Base
 
+(** Structured errors and warnings from validation or generation. *)
 module Diagnostic : sig
-  (** [path] is a JSON Pointer into the input or configuration. *)
+  (** [path] locates the problem using a JSON Pointer into the input or
+      configuration. [code] identifies the kind of issue and [message]
+      describes it for the caller. *)
   type t =
     { path : string
     ; code : string
     ; message : string
     }
 
+  (** Formats the location, code, and message for human-readable output. *)
   val to_string : t -> string
 end
 
+(** Options for names, shared schema identities, and supported wire formats. *)
 module Config : sig
+  (** Generator options built from defaults or a JSON configuration object. *)
   type t
 
   (** No metadata selectors. Names and identities come from local references
       or operation locations. Runtime and serialization overrides are disabled. *)
   val default : t
 
-  (** [decode_errors] defaults to ["strict"], requiring all reachable error
+  (** Parses a JSON configuration object. Missing options use {!default}.
+
+      [decode_errors] defaults to ["strict"], requiring all reachable error
       responses. ["auto"] uses the built-in JSON case for omitted statuses
       and keeps typed mappings for explicitly declared responses.
       [nullable_query="literal_null"] reserves a query value for null.
@@ -35,6 +48,7 @@ module Config : sig
   val of_yojson : Yojson.Safe.t -> (t, Diagnostic.t list) Result.t
 end
 
+(** Named input to generation from one or more related documents. *)
 module Source : sig
   (** [name] identifies a document in diagnostics and scopes anonymous schemas.
       Use stable, unique names. [group] overrides grouping by URL segment without
@@ -47,8 +61,10 @@ module Source : sig
     }
 end
 
+(** One generated OCaml implementation or interface. *)
 module Generated_file : sig
-  (** Paths are fixed relative filenames, never paths derived from input metadata. *)
+  (** [path] is a fixed filename relative to the output directory and
+      [contents] holds the complete source text. *)
   type t =
     { path : string
     ; contents : string

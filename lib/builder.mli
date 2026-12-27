@@ -122,12 +122,14 @@ end
 module Openapi : sig
   (** Supported output dialects; independent of the application [info.version]. *)
   module Spec_version : sig
+    (** OpenAPI dialect selected when exporting a compiled contract. *)
     type t =
       | V3_0_3
       | V3_1_0
       | V3_2_1
   end
 
+  (** Diagnostic for a schema construct that the target dialect cannot represent. *)
   module Export_error : sig
     (** The JSON Pointer identifies the unsupported schema position. *)
     type t =
@@ -135,6 +137,7 @@ module Openapi : sig
       ; message : string
       }
 
+    (** Formats the JSON Pointer and diagnostic together. *)
     val to_string : t -> string
   end
 
@@ -150,6 +153,7 @@ module Openapi : sig
       | Response_body of string list
       | Response_header of string
 
+    (** Target operation and optional parameter bindings and description. *)
     type t
 
     (** [operation_id] names the target operation. Prefix a parameter name with
@@ -337,12 +341,13 @@ module Backend : sig
     (** Retrieves a router-decoded path capture. *)
     val param : req -> string -> string
 
-    (** Retrieves all values for one query name in wire order. Scalar DSL
-        parameters reject more than one value instead of inheriting a
-        framework-specific first/last-value policy. *)
+    (** Retrieves all values for one query name in wire order. The DSL uses
+        the full list to reject unexpected duplicates and decode repeated
+        collections in order. *)
     val query : req -> string -> string list
 
-    (** Header lookup is case-insensitive in HTTP backends. *)
+    (** Case-insensitive lookup. For Accept, combine all field lines in wire
+        order using commas. Distinguish an absent field from [Some ""]. *)
     val header : req -> string -> string option
 
     (** Buffers at most [max_bytes] and returns [`Too_large] on overflow.
@@ -487,7 +492,8 @@ module Parameter : sig
     -> (module S with type t = bool)
 end
 
-(** Typed array query codecs. Requiredness belongs to the URI declaration. *)
+(** Typed array and object query codecs. Requiredness belongs to the URI
+    declaration. *)
 module Query : sig
   (** CSV uses one query occurrence; repeated preserves occurrence order.
       CSV cannot escape commas inside an individual element. *)
@@ -718,11 +724,13 @@ module Response_payload : sig
   end
 end
 
-(** Failures reported before an endpoint handler is invoked. *)
+(** Failures from decoding request parameters and bodies. *)
 module Decode_error : sig
-  (** Failures produced before the user handler runs. They map to 400, 413, or
-      415 according to the constructor; applications control only the JSON
-      payload through {!Make.Decode_error_response}. *)
+  (** Parameter validation completes before the handler receives any
+      arguments. Body validation runs on the handler's first call to
+      {!Make.Request_body.read}. The constructor
+      determines whether a rejection returns 400, 413, or 415. Applications
+      configure its response payload through {!Make.Decode_error_response}. *)
   type t =
     | Invalid_parameter of
         { source : [ `Path | `Query | `Header ]
@@ -740,12 +748,13 @@ module Decode_error : sig
         { source : [ `Query ]
         ; name : string
         }
-    (** A scalar or CSV query parameter occurred more than once; HTTP 400.
-        Repeated collection codecs deliberately allow multiple occurrences. *)
+    (** A query name that expects one value occurred more than once. This
+        includes the wire names of exploded or deep-object properties.
+        Maps to HTTP 400. Repeated collections allow multiple occurrences. *)
     | Invalid_json of { error : string }
     (** The bounded request body is not syntactically valid JSON; HTTP 400. *)
     | Invalid_body of { error : string }
-    (** JSON syntax was valid but the payload decoder rejected it; HTTP 400. *)
+    (** The selected payload decoder rejected the body; HTTP 400. *)
     | Unsupported_media_type of
         { expected : string list
         ; actual : string option
@@ -754,6 +763,85 @@ module Decode_error : sig
         Rejection happens before reading the body. *)
     | Body_too_large of { max_bytes : int }
     (** The body exceeded its configured byte limit; HTTP 413. *)
+end
+
+(** Backend-independent request decoders for use with [Request.one_of]. Their
+    media types and wire schemas also describe the request body in OpenAPI. *)
+module Decoder : sig
+  (** Application-supplied decoder for a single media type. *)
+  module type S = sig
+    (** OCaml value produced by decoding the wire representation. *)
+    type t
+
+    (** Concrete media type without parameters or wildcards. Compilation
+        validates the name and matching ignores case. *)
+    val content_type : string
+
+    (** Describes the wire representation consumed by [decode]. *)
+    val schema : t Json_schema.t
+
+    (** Decodes the original body bytes after media type and size validation.
+        An [Error] is exposed to the decode-error policy as [Invalid_body]. *)
+    val decode : string -> (t, string) Result.t
+  end
+
+  (** Buffered decoder indexed by its result type, with its wire contract. *)
+  type 'a t
+
+  (** Packages an application decoder with the media type and schema it declares. *)
+  val custom : (module S with type t = 'a) -> 'a t
+
+  (** Parses the body with Yojson and then invokes the DTO decoder.
+      [media_types] defaults to [application/json]. An explicit list must
+      be non-empty and contain concrete [application/json] or
+      [application/subtype+json] types without parameters. [Request.one_of]
+      rejects duplicates after lowercasing, including within one decoder. *)
+  val json
+    :  ?media_types:string list
+    -> (module Request_payload.S with type t = 'a)
+    -> 'a t
+
+  (** Maps a successful value without changing the wire schema. *)
+  val map : 'a t -> f:('a -> 'b) -> 'b t
+end
+
+(** Backend-independent encoders for [Response.negotiate]. Each encoder
+    describes one representation in OpenAPI. Encoding functions should be pure. *)
+module Encoder : sig
+  (** Application-supplied encoder for a single media type. *)
+  module type S = sig
+    (** OCaml payload consumed by the encoder. *)
+    type t
+
+    (** Concrete media type without parameters or wildcards. Compilation
+        validates the name and the response uses its lowercase form. *)
+    val content_type : string
+
+    (** Describes the wire representation emitted by [encode]. *)
+    val schema : t Json_schema.t
+
+    (** Serializes the payload to a buffered byte string for the response body. *)
+    val encode : t -> string
+  end
+
+  (** Buffered encoder indexed by its input type, with its wire contract. *)
+  type 'a t
+
+  (** Uses the application encoder's bytes directly with its lowercase
+      declared media type. *)
+  val custom : (module S with type t = 'a) -> 'a t
+
+  (** Encodes the DTO through Yojson. The media type defaults to
+      [application/json] and can be a concrete [application/subtype+json] type. *)
+  val json : ?content_type:string -> (module Response_payload.S with type t = 'a) -> 'a t
+
+  (** Emits UTF-8 text with [charset=utf-8] and a string schema in OpenAPI.
+      The media type defaults to [text/plain]. *)
+  val text : ?content_type:string -> encode:('a -> string) -> unit -> 'a t
+
+  (** Emits opaque bytes with a binary string schema in OpenAPI. The media
+      type defaults to [application/octet-stream]. *)
+  val binary : ?content_type:string -> encode:('a -> string) -> unit -> 'a t
 end
 
 (** Specializes the endpoint DSL to a backend while preserving its native
@@ -788,7 +876,7 @@ module Make (B : Backend.S) : sig
     val to_decode_error : error -> Decode_error.t
   end
 
-  (** Request-body declarations and runtime decoding. JSON, text, and binary
+  (** Request-body declarations and runtime decoding. All buffered
       bodies inherit the application limit from {!compile}, defaulting to
       1,048,576 bytes when neither limit is set. An explicit positive endpoint
       limit can tighten the application limit.
@@ -803,13 +891,31 @@ module Make (B : Backend.S) : sig
     val empty : unit t
 
     (** On [Request_body.read], requires a JSON media type, buffers within
-            [max_body_bytes], and invokes the DTO decoder. [media_types] defaults to
-            [["application/json"]]; explicit vendor JSON types are shared with
-            OpenAPI. Invalid declarations are rejected by [compile]. *)
+        [max_body_bytes], and invokes the DTO decoder. [media_types] defaults
+        to [["application/json"]]. An explicit list is lowercased, sorted, and
+        deduplicated for matching and OpenAPI rendering. Invalid media types
+        are rejected by [compile]. *)
     val json
       :  ?max_body_bytes:int
       -> ?media_types:string list
       -> (module Request_payload.S with type t = 'a)
+      -> 'a Request_body.t t
+
+    (** A single raw-byte decoder. Its [Error] becomes [Invalid_body]. *)
+    val custom
+      :  ?max_body_bytes:int
+      -> (module Decoder.S with type t = 'a)
+      -> 'a Request_body.t t
+
+    (** Selects exactly one decoder by Content-Type on the first read.
+        Matching ignores case and Content-Type parameters. Missing or
+        unsupported types yield 415 before buffering. Media types must be
+        unique after normalization. OpenAPI uses the first decoder's
+        description and each media type's own schema. *)
+    val one_of
+      :  ?max_body_bytes:int
+      -> 'a Decoder.t
+      -> 'a Decoder.t list
       -> 'a Request_body.t t
 
     (** A text body. [content_type] defaults to [text/plain] and must be a
@@ -860,6 +966,30 @@ module Make (B : Backend.S) : sig
       :  ?content_type:string
       -> ?description:string
       -> (module Response_payload.S with type t = 'a)
+      -> 'a t
+
+    (** Sends the encoder output as-is, independently of Accept. [description]
+        defaults to the schema's description. *)
+    val custom : ?description:string -> (module Encoder.S with type t = 'a) -> 'a t
+
+    (** Selects the success representation from Accept after resolving the
+        context and validating request parameters. The handler receives its
+        first argument only after selection succeeds.
+        The default is used when Accept is absent and leads the server's
+        preference order for ties. Even an empty alternatives list enables
+        negotiation. With no acceptable representation, the core responds with
+        HTTP 406 and a JSON [available] list of media types in server order.
+
+        Compilation requires distinct media types and permits negotiation
+        on the sole explicit 2xx response. Guard and decode-error responses
+        use fixed representations. Negotiation reserves status 406 and the
+        Vary header. All core responses for the operation carry
+        [Vary: Accept]. [description] defaults to the default encoder's
+        description. *)
+    val negotiate
+      :  ?description:string
+      -> default:'a Encoder.t
+      -> 'a Encoder.t list
       -> 'a t
 
     (** Declares UTF-8 text. [content_type] defaults to [text/plain] and must
@@ -1021,12 +1151,14 @@ module Make (B : Backend.S) : sig
 
   (** Policies for rendering failures produced during automatic request decoding. *)
   module Decode_error_response : sig
-    (** Rendering policy selected before invoking a handler. *)
+    (** Rendering policy for parameter failures and rejected request bodies. *)
     type t
 
     (** A payload and its typed mapping, paired without erasing their relationship. *)
     type case
 
+    (** Maps a decode error to the payload required by a fixed [response].
+        The error still determines the HTTP status. *)
     val case : response:'a Response.t -> map:(Decode_error.t -> 'a) -> case
 
     (** The sanitized built-in JSON response for use alongside custom cases. *)
@@ -1047,9 +1179,9 @@ module Make (B : Backend.S) : sig
             component schema. *)
     val default : t
 
-    (** Defines one typed JSON shape for path, query, media-type, size, and
-            body decode failures. Runtime selects the fixed 400, 413, or 415
-            status and OpenAPI declares every status reachable by the endpoint. *)
+    (** Defines one typed JSON shape for parameter, media type, size, and body
+        decode failures. Runtime selects the fixed 400, 413, or 415 status.
+        OpenAPI declares every status reachable by the endpoint. *)
     val json
       :  payload:(module Response_payload.S with type t = 'a)
       -> map:(Decode_error.t -> 'a)
@@ -1081,10 +1213,9 @@ module Make (B : Backend.S) : sig
     type t
 
     (** Creates a group of runtime-only routes from {!Unsafe.route} with shared
-        metadata. Typed endpoints use {!make_with_context}. [decode_error]
-            overrides the application policy for fallible routes unless an
-            endpoint supplies its own policy. [description] defaults to the
-            empty string. *)
+        metadata. [prefix] contains static path segments. Raw handlers own
+        request decoding, so [decode_error] has no effect on them.
+        [description] defaults to the empty string. *)
     val make
       :  ?prefix:string list
       -> ?decode_error:Decode_error_response.t
@@ -1100,11 +1231,11 @@ module Make (B : Backend.S) : sig
     type 'context route
 
     (** Attaches one typed context to every route finalized with [==>]. The
-            context is resolved only for the
-            matched route, and its guard responses and security requirements
-            are emitted on every attached OpenAPI operation. Split routes into
-            multiple groups when they need different authorization policies.
-            [description] defaults to the empty string. *)
+        matched route resolves the context, and every attached OpenAPI
+        operation includes its guard responses and security requirements.
+        [prefix] contains static path segments. [decode_error] overrides the
+        application policy unless the endpoint supplies its own policy.
+        [description] defaults to the empty string. *)
     val make_with_context
       :  ?prefix:string list
       -> ?decode_error:Decode_error_response.t
@@ -1219,12 +1350,19 @@ module Make (B : Backend.S) : sig
 
   (** Builds origin-relative HTTP targets from typed path and query arguments. *)
   module Href : sig
+    (** Failures encoding a typed URI. The payload identifies the offending
+        literal segment or names the relevant path or query parameter. *)
     type error =
       | Invalid_static_segment of string
+      (** A literal or prefix segment is invalid in an origin-relative target. *)
       | Missing_encoder of string
+      (** The argument declaration has no encoder for producing a URI. *)
       | Invalid_path_value of string
+      (** The path value encodes as an empty segment, a dot segment, or [/]. *)
       | Invalid_query_collection of string
+      (** The query value cannot be encoded with the declared collection format. *)
 
+    (** An origin-relative HTTP request target or an encoding error. *)
     type target = (string, error) Result.t
 
     (** Returns a curried function taking the URI's path and query arguments in
@@ -1285,10 +1423,10 @@ module Make (B : Backend.S) : sig
           before rendering it in the target query format. *)
       val request : 'value Param.t -> ('response, 'value) t
 
-      (** Selects a value from the JSON produced by the response codec and
-          publishes its JSON Pointer in OpenAPI. An omitted field is absent.
-          A present value must be a non-null scalar or an array of non-null
-          scalars compatible with the target parameter. *)
+      (** Selects a value from a fixed {!Response.json} response and publishes
+          its JSON Pointer in OpenAPI. An omitted field is absent. A present
+          value must be a non-null scalar or an array of non-null scalars
+          compatible with the target parameter. *)
       val response_body : ('response, 'value) Json_field.t -> ('response, 'value) t
 
       (** Reads the encoded value of the same header declaration used in the
@@ -1516,7 +1654,7 @@ module Make (B : Backend.S) : sig
           ; status : int
           ; name : string
           ; reason : string
-          }
+          } (** A link has an invalid name, source, target, or parameter binding. *)
       | Duplicate_parameter of
           { meth : string
           ; path : string
@@ -1542,16 +1680,14 @@ module Make (B : Backend.S) : sig
           { meth : string
           ; path : string
           ; status : int
-          }
-      (** A declared 204, 205, or 304 response carries a text or JSON payload
-          instead of an empty representation. *)
+          } (** A declared 204, 205, or 304 response carries a body. *)
       | Invalid_application_body_limit of int
       (** The application-wide body limit is zero or negative. *)
       | Invalid_body_limit of
           { meth : string
           ; path : string
           ; max_body_bytes : int
-          } (** A JSON, text, or binary request-body limit is zero or negative. *)
+          } (** A request-body limit is zero or negative. *)
       | Invalid_json_media_types of
           { meth : string
           ; path : string
@@ -1559,14 +1695,19 @@ module Make (B : Backend.S) : sig
           }
       (** JSON media types must be a non-empty list of concrete application/json
           or application/subtype+json tokens, without parameters or wildcards. *)
+      | Invalid_negotiation of
+          { meth : string
+          ; path : string
+          ; reason : string
+          } (** A negotiated response is misplaced or conflicts with another status. *)
       | Invalid_content_type of
           { meth : string
           ; path : string
           ; status : int option
           ; content_type : string
           }
-      (** A declared media type is invalid or conflicts with another representation
-          of the same status. [status] is [None] for request bodies. *)
+      (** A media type is invalid or duplicates another representation in the
+          request body or response status. [status] is [None] for requests. *)
       | Reserved_request_header of
           { meth : string
           ; path : string
@@ -1584,8 +1725,8 @@ module Make (B : Backend.S) : sig
           ; status : int
           ; name : string
           }
-      (** A response header declaration attempts to control a representation
-          or transport header owned by the payload or backend. *)
+      (** A declaration uses a representation or transport header owned by the
+          core or backend. Negotiated operations also reserve Vary. *)
       | Duplicate_response_header of
           { meth : string
           ; path : string
@@ -1639,11 +1780,13 @@ module Make (B : Backend.S) : sig
     (** Builds the backend-specific runtime application. *)
     val app : t -> B.app_builder
 
-    (** Renders the OpenAPI document from the compiled contract. *)
+    (** Renders the OpenAPI 3.1.0 document from the compiled contract. *)
     val openapi : ?config:Openapi.Config.t -> t -> Yojson.Safe.t
 
-    (** Exports without weakening schemas. Unsupported 3.0.3 constructs return
-        diagnostics; 3.1.0 is identical to {!openapi}. *)
+    (** Exports the contract in the selected dialect. Version 3.0.3 lowers
+        compatible schema constructs and reports unsupported ones. Version
+        3.1.0 matches {!openapi}. Version 3.2.1 updates the root OpenAPI
+        version field. *)
     val export_openapi
       :  ?config:Openapi.Config.t
       -> spec_version:Openapi.Spec_version.t

@@ -24,7 +24,7 @@ Opium-приложения есть отдельное [руководство �
 В [руководстве по JSON-фильтрам](openapi_filter_codegen.md) показано, как
 использовать `x-domain` и `typed-sql` с текущей версией библиотеки.
 
-[ADR 0005](adr/0005-response-content-negotiation.md) предлагает типизированные
+[ADR 0005](adr/0005-response-content-negotiation.md) описывает типизированные
 кодеки приложения, выбор декодера по `Content-Type` и формата ответа по `Accept`.
 
 Явные преобразования Domain ↔ DTO для обоих режимов описаны в

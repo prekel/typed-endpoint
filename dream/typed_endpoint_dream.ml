@@ -72,7 +72,17 @@ let route meth path handler =
 
 let param = Dream.param
 let query = Dream.queries
-let header request name = Dream.header request name
+
+let header request name =
+  if String.Caseless.equal name "accept" then (
+    match
+      Dream.headers request name
+    with
+    | [] -> None
+    | values -> Some (String.concat ~sep:"," values))
+  else
+    Dream.header request name
+;;
 
 let method_to_string : Typed_endpoint.Method.t -> string = function
   | `GET -> "GET"

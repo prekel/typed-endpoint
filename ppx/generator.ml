@@ -89,6 +89,8 @@ let rec schema_of_core_type ~(config : Attrs.config) ?(recursive_types = []) cor
       ( Schema.type_def ~loc "string" |> Schema.string_lengths ~loc ~minimum:1 ~maximum:1
       , false )
     | [%type: unit] -> Schema.type_def ~loc "null", false
+    | [%type: Yojson.Safe.t] | [%type: Yojson.Safe.json] ->
+      [%expr Typed_endpoint.Json_schema.any], false
     | [%type: ([%t? ok], [%t? error]) result]
     | [%type: ([%t? ok], [%t? error]) Result.t]
     | [%type: ([%t? ok], [%t? error]) Stdlib.result] ->

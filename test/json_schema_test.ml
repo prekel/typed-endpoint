@@ -17,6 +17,10 @@ module Ppx_boolean = struct
   type t = bool [@@deriving jsonschema { no_yojson = true }]
 end
 
+module Ppx_json = struct
+  type t = Yojson.Safe.t [@@deriving yojson, jsonschema]
+end
+
 module Ppx_array = struct
   type t = string list [@@deriving jsonschema { no_yojson = true }]
 end
@@ -305,7 +309,9 @@ let%expect_test "primitive smart constructors agree with PPX schemas" =
   print_if_equal (Json_schema.number ()) Ppx_number.t_jsonschema;
   [%expect {| { "type": "number" } |}];
   print_if_equal (Json_schema.boolean ()) Ppx_boolean.t_jsonschema;
-  [%expect {| { "type": "boolean" } |}]
+  [%expect {| { "type": "boolean" } |}];
+  print_if_equal Json_schema.any Ppx_json.t_jsonschema;
+  [%expect {| true |}]
 ;;
 
 let%expect_test "composed smart constructors agree with PPX schemas" =

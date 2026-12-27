@@ -165,6 +165,7 @@ module Openapi : sig
       | Response_body of string list
       | Response_header of string
 
+    (** Target operation, parameter assignments, and optional description. *)
     type t =
       { operation_id : string
       ; parameters : (string * value) list
@@ -227,12 +228,15 @@ type param_kind =
   | `Header
   ]
 
+(** Serialization of an object query argument. Exploded and deep-object
+    encodings list the property names the backend can look up individually. *)
 type query_object_encoding =
   [ `Form
   | `Exploded of string list
   | `Deep_object of string list
   ]
 
+(** Explicit serialization for a non-scalar parameter or a JSON value. *)
 type parameter_encoding =
   [ `Csv
   | `Repeated
@@ -240,7 +244,8 @@ type parameter_encoding =
   | `Object of query_object_encoding
   ]
 
-(** Pairs each declared member with the name consumed on the wire. *)
+(** Pairs each declared member with the name consumed on the wire. A form
+    object has no individual wire names because it occupies one occurrence. *)
 val query_members : string -> query_object_encoding -> (string * string) list
 
 (** The documentation contract for a path, query, or header parameter. Path
@@ -255,19 +260,25 @@ type param =
   ; metadata : Documentation.t
   }
 
-(** The request entity accepted by an endpoint.
+(** Wire schema and normalized media types for one decoder. [json] identifies
+    the built-in JSON codec, which adds JSON-specific media type constraints. *)
+type decoder =
+  { schema : Schema.t
+  ; media_types : string list
+  ; json : bool
+  }
 
-    JSON and text bodies are required when declared. [max_body_bytes] is a
-    strict positive upper bound that the backend must enforce while reading,
-    before unbounded buffering can occur. *)
+(** A declared body is required in OpenAPI. [max_body_bytes] bounds buffering
+    on the first runtime read and must be positive. *)
 type request_body =
-  | No_body (** The endpoint does not consume a request entity. *)
-  | Json_body of
-      { schema : Schema.t
+  | No_body (** The endpoint has no declared request entity. *)
+  | Decoded_body of
+      { decoders : decoder list
       ; metadata : Documentation.t
       ; max_body_bytes : int
-      ; media_types : string list
-      } (** A declared JSON entity decoded according to [schema]. *)
+      }
+  (** A buffered body decoded by media type. Each decoder contributes its own
+      schema, and the first contributes the request body's documentation. *)
   | Text_body of
       { metadata : Documentation.t
       ; max_body_bytes : int
@@ -279,13 +290,19 @@ type request_body =
       ; content_type : string
       } (** Raw bytes with a single declared media type. *)
 
-(** A response representation advertised for one status code. JSON schemas
+(** A response representation advertised for one status code. Structured schemas
     for the same media type are merged with [anyOf] because the schemas can
     overlap. *)
 type response_content =
-  | Text of string
+  | Text of string (** UTF-8 text with a plain string schema. *)
   | Binary of string (** Raw bytes with the given media type. *)
-  | Json of string * Schema.t list
+  | Structured of
+      { content_type : string
+      ; schemas : Schema.t list
+      ; json : bool
+      }
+  (** An encoder's declared wire schemas. [json] indicates the built-in JSON
+      codec and enables JSON media type validation during compilation. *)
 
 (** One response header declared for a status. Header names are compared
     case-insensitively during validation, while [name] is retained for OpenAPI
@@ -300,9 +317,11 @@ type response_header =
 
 (** Documentation and all media representations for one response status. An
     empty [content] denotes a response without a body, as required for 204,
-    205, and 304. *)
+    205, and 304. [negotiated] flags an explicit Accept-based declaration,
+    which causes compilation to add the operation's 406 and Vary contracts. *)
 type response_payload =
   { metadata : Documentation.t
+  ; negotiated : bool
   ; content : response_content list
   ; headers : response_header list
   ; links : (string * Openapi.Link.t) list
@@ -399,7 +418,7 @@ module Compile_error : sig
         ; status : int
         ; name : string
         ; reason : string
-        }
+        } (** A link has an invalid name, source, target, or parameter binding. *)
     | Duplicate_parameter of
         { meth : string
         ; path : string
@@ -430,15 +449,14 @@ module Compile_error : sig
         { meth : string
         ; path : string
         ; status : int
-        }
-    (** A status that forbids content was associated with a text or JSON representation. *)
+        } (** A status that forbids content was associated with a response body. *)
     | Invalid_application_body_limit of int
     (** The application-wide body limit is zero or negative. *)
     | Invalid_body_limit of
         { meth : string
         ; path : string
         ; max_body_bytes : int
-        } (** A JSON, text, or binary request-body limit is zero or negative. *)
+        } (** A request-body limit is zero or negative. *)
     | Invalid_json_media_types of
         { meth : string
         ; path : string
@@ -446,14 +464,21 @@ module Compile_error : sig
         }
     (** A JSON body has no allowed media types, or an entry is not a concrete
         application/json or application/subtype+json token without parameters. *)
+    | Invalid_negotiation of
+        { meth : string
+        ; path : string
+        ; reason : string
+        }
+    (** Negotiation is outside the sole explicit success response or conflicts
+        with another response's use of status 406. *)
     | Invalid_content_type of
         { meth : string
         ; path : string
         ; status : int option
         ; content_type : string
         }
-    (** A declared media type is invalid or conflicts with another representation
-        of the same status. [status] is [None] for request bodies. *)
+    (** A media type is invalid or duplicates another representation in the
+        request body or response status. [status] is [None] for requests. *)
     | Reserved_request_header of
         { meth : string
         ; path : string
@@ -547,8 +572,15 @@ module Compiled : sig
   val security_schemes : t -> Security.Scheme.t list
 end
 
+(** Checks one already encoded static group-prefix segment. Captures, wildcard
+    segments, dot navigation, invalid escapes, and separators are rejected. *)
 val valid_group_prefix_segment : string -> bool
+
+(** Tests the URI unreserved set: ASCII letters, digits, hyphen, period,
+    underscore, and tilde. *)
 val uri_unreserved : char -> bool
+
+(** Tests the URI sub-delimiter set used when serializing static segments. *)
 val uri_sub_delimiter : char -> bool
 
 (** Joins path-prefix segments with slashes. The empty prefix becomes [""], and

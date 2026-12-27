@@ -210,13 +210,18 @@ type param =
   ; metadata : Documentation.t
   }
 
+type decoder =
+  { schema : Schema.t
+  ; media_types : string list
+  ; json : bool
+  }
+
 type request_body =
   | No_body
-  | Json_body of
-      { schema : Schema.t
+  | Decoded_body of
+      { decoders : decoder list
       ; metadata : Documentation.t
       ; max_body_bytes : int
-      ; media_types : string list
       }
   | Text_body of
       { metadata : Documentation.t
@@ -232,7 +237,11 @@ type request_body =
 type response_content =
   | Text of string
   | Binary of string
-  | Json of string * Schema.t list
+  | Structured of
+      { content_type : string
+      ; schemas : Schema.t list
+      ; json : bool
+      }
 
 type response_header =
   { name : string
@@ -244,6 +253,7 @@ type response_header =
 
 type response_payload =
   { metadata : Documentation.t
+  ; negotiated : bool
   ; content : response_content list
   ; headers : response_header list
   ; links : (string * Openapi.Link.t) list
@@ -352,6 +362,11 @@ module Compile_error = struct
         { meth : string
         ; path : string
         ; media_types : string list
+        }
+    | Invalid_negotiation of
+        { meth : string
+        ; path : string
+        ; reason : string
         }
     | Invalid_content_type of
         { meth : string
@@ -465,6 +480,8 @@ module Compile_error = struct
       ^ meth
       ^ " "
       ^ path
+    | Invalid_negotiation { meth; path; reason } ->
+      Printf.sprintf "invalid response negotiation: %s %s: %s" meth path reason
     | Invalid_content_type { meth; path; status; content_type } ->
       let target =
         match status with
@@ -896,22 +913,26 @@ let deduplicate_schemas schemas =
 ;;
 
 let merge_payloads primary secondary =
-  let text, binary, json =
+  let text, binary, structured =
     List.partition3_map (primary.content @ secondary.content) ~f:(function
       | Text content_type -> `Fst content_type
       | Binary content_type -> `Snd content_type
-      | Json (content_type, schemas) -> `Trd (content_type, schemas))
+      | Structured { content_type; schemas; json } -> `Trd (content_type, (schemas, json)))
   in
   let unique types ~f =
     List.dedup_and_sort types ~compare:String.compare |> List.map ~f
   in
   let text_content = unique text ~f:(fun content_type -> Text content_type) in
   let binary_content = unique binary ~f:(fun content_type -> Binary content_type) in
-  let json_content =
-    Map.of_alist_multi (module String) json
+  let structured_content =
+    Map.of_alist_multi (module String) structured
     |> Map.to_alist
     |> List.map ~f:(fun (content_type, schemas) ->
-      Json (content_type, deduplicate_schemas (List.concat schemas)))
+      Structured
+        { content_type
+        ; schemas = deduplicate_schemas (List.concat_map schemas ~f:fst)
+        ; json = List.exists schemas ~f:snd
+        })
   in
   let headers =
     List.fold secondary.headers ~init:primary.headers ~f:(fun headers header ->
@@ -931,7 +952,11 @@ let merge_payloads primary secondary =
       else
         links @ [ entry ])
   in
-  { primary with headers; links; content = text_content @ binary_content @ json_content }
+  { primary with
+    headers
+  ; links
+  ; content = text_content @ binary_content @ structured_content
+  }
 ;;
 
 let add_response responses additional =
@@ -947,12 +972,49 @@ let add_response responses additional =
     responses @ [ additional ]
 ;;
 
-let add_implicit_responses (endpoint : endpoint) =
+let with_negotiation responses =
+  let vary : response_header =
+    { name = "Vary"
+    ; required = true
+    ; json = false
+    ; schema = Schema.v (Json_schema.string ~enum:[ "Accept" ] ())
+    ; metadata = Documentation.v ~description:"Response varies by Accept" ()
+    }
+  in
+  let schema = Accept.Not_acceptable.t_jsonschema in
+  let not_acceptable =
+    { status = 406
+    ; payload =
+        { metadata = Documentation.v ~description:"Not Acceptable" ()
+        ; negotiated = false
+        ; content =
+            [ Structured
+                { content_type = "application/json"
+                ; schemas = [ Schema.v ?name:(Json_schema.schema_name schema) schema ]
+                ; json = true
+                }
+            ]
+        ; headers = []
+        ; links = []
+        }
+    }
+  in
+  List.map (responses @ [ not_acceptable ]) ~f:(fun ({ payload; _ } as response) ->
+    { response with payload = { payload with headers = vary :: payload.headers } })
+;;
+
+let add_implicit_responses ~negotiated (endpoint : endpoint) =
   let responses =
     List.fold
       (endpoint.decode_error_responses @ endpoint.context_responses)
       ~init:endpoint.responses
       ~f:add_response
+  in
+  let responses =
+    if negotiated then
+      with_negotiation responses
+    else
+      responses
   in
   { endpoint with responses; decode_error_responses = []; context_responses = [] }
 ;;
@@ -971,21 +1033,21 @@ let schemas_of_endpoint (endpoint : endpoint) =
   let request =
     match endpoint.request_body with
     | No_body | Text_body _ | Binary_body _ -> []
-    | Json_body { schema; _ } -> [ schema ]
+    | Decoded_body { decoders; _ } -> List.map decoders ~f:(fun d -> d.schema)
   in
   let responses =
     List.concat_map endpoint.responses ~f:(fun response ->
       List.map response.payload.headers ~f:(fun header -> header.schema)
       @ List.concat_map response.payload.content ~f:(function
         | Text _ | Binary _ -> []
-        | Json (_, schemas) -> schemas))
+        | Structured { schemas; _ } -> schemas))
   in
   params @ request @ responses
 ;;
 
 let body_limit = function
   | No_body -> None
-  | Json_body { max_body_bytes; _ }
+  | Decoded_body { max_body_bytes; _ }
   | Text_body { max_body_bytes; _ }
   | Binary_body { max_body_bytes; _ } -> Some max_body_bytes
 ;;
@@ -1067,6 +1129,52 @@ let validate_response_links ~operations ~add_error ~meth ~path (endpoint : endpo
         | Request_query _
         | Response_body _
         | Response_header _ -> ())))
+;;
+
+let validate_negotiation ~add_error ~path ~declared_responses (endpoint : endpoint) =
+  let meth = endpoint.meth in
+  let invalid reason =
+    add_error (Compile_error.Invalid_negotiation { meth; path; reason })
+  in
+  let negotiates r = r.payload.negotiated in
+  let success r = r.status >= 200 && r.status < 300 in
+  let negotiated = List.exists endpoint.responses ~f:negotiates in
+  if
+    List.exists
+      (endpoint.context_responses @ endpoint.decode_error_responses)
+      ~f:negotiates
+  then
+    invalid "a guard or decode error cannot negotiate";
+  if negotiated then (
+    if
+      List.count endpoint.responses ~f:success <> 1
+      || List.exists endpoint.responses ~f:(fun r -> negotiates r && not (success r))
+    then
+      invalid "only the single successful response may negotiate";
+    if List.exists declared_responses ~f:(fun r -> r.status = 406) then
+      invalid "status 406 is reserved");
+  (* Check the source of each link before same-status responses are merged. *)
+  List.iter declared_responses ~f:(fun { status; payload } ->
+    let custom = function
+      | Structured { json = false; _ } -> true
+      | _ -> false
+    in
+    if payload.negotiated || List.exists payload.content ~f:custom then
+      List.iter payload.links ~f:(fun (name, (link : Openapi.Link.t)) ->
+        if
+          List.exists link.parameters ~f:(function
+            | _, Openapi.Link.Response_body _ -> true
+            | _ -> false)
+        then
+          add_error
+            (Compile_error.Invalid_response_link
+               { meth
+               ; path
+               ; status
+               ; name
+               ; reason = "body source requires a fixed JSON response"
+               })));
+  negotiated
 ;;
 
 let compile (groups : group list) : (Compiled.t, Compile_error.t list) Result.t =
@@ -1176,12 +1284,24 @@ let compile (groups : group list) : (Compiled.t, Compile_error.t list) Result.t 
                | (Text_body { content_type; _ } | Binary_body { content_type; _ })
                  when not (valid_content_type content_type) ->
                  invalid_content_type None content_type
-               | Json_body { media_types; _ }
-                 when List.is_empty media_types
-                      || not (List.for_all media_types ~f:valid_json_media_type) ->
-                 add_error
-                   (Compile_error.Invalid_json_media_types
-                      { meth = route.meth; path; media_types })
+               | Decoded_body { decoders; _ } ->
+                 let seen = Hash_set.create (module String) in
+                 List.iter decoders ~f:(fun { media_types; json; _ } ->
+                   if
+                     json
+                     && (List.is_empty media_types
+                         || not (List.for_all media_types ~f:valid_json_media_type))
+                   then
+                     add_error
+                       (Compile_error.Invalid_json_media_types
+                          { meth = route.meth; path; media_types })
+                   else
+                     List.iter media_types ~f:(fun media_type ->
+                       if
+                         (not (valid_content_type media_type))
+                         || Result.is_error (Hash_set.strict_add seen media_type)
+                       then
+                         invalid_content_type None media_type))
                | _ -> ());
               let statuses =
                 List.map endpoint.responses ~f:(fun response -> response.status)
@@ -1219,6 +1339,9 @@ let compile (groups : group list) : (Compiled.t, Compile_error.t list) Result.t 
                 endpoint.responses @ endpoint.decode_error_responses
                 @ endpoint.context_responses
               in
+              let negotiated =
+                validate_negotiation ~add_error ~path ~declared_responses endpoint
+              in
               let duplicate_response_header_keys = Hash_set.create (module String) in
               List.iter declared_responses ~f:(fun response ->
                 List.iter response.payload.headers ~f:(fun header ->
@@ -1227,14 +1350,15 @@ let compile (groups : group list) : (Compiled.t, Compile_error.t list) Result.t 
                       (Compile_error.Invalid_header_name
                          { meth = route.meth; path; name = header.name });
                   if
-                    List.exists
-                      [ "content-type"
-                      ; "content-length"
-                      ; "transfer-encoding"
-                      ; "trailer"
-                      ; "connection"
-                      ]
-                      ~f:(String.Caseless.equal header.name)
+                    (negotiated && String.Caseless.equal header.name "vary")
+                    || List.exists
+                         [ "content-type"
+                         ; "content-length"
+                         ; "transfer-encoding"
+                         ; "trailer"
+                         ; "connection"
+                         ]
+                         ~f:(String.Caseless.equal header.name)
                   then
                     add_error
                       (Compile_error.Reserved_response_header
@@ -1273,14 +1397,20 @@ let compile (groups : group list) : (Compiled.t, Compile_error.t list) Result.t 
                 add_error
                   (Compile_error.Duplicate_response_status
                      { meth = route.meth; path; status }));
-              let endpoint = add_implicit_responses endpoint in
+              let endpoint = add_implicit_responses ~negotiated endpoint in
               List.iter endpoint.responses ~f:(fun response ->
                 let seen = Hash_set.create (module String) in
                 List.iter response.payload.content ~f:(fun representation ->
                   let content_type, valid =
                     match representation with
                     | Text value | Binary value -> value, valid_content_type value
-                    | Json (value, _) -> value, valid_json_media_type value
+                    | Structured { content_type; json; _ } ->
+                      ( content_type
+                      , (if json then
+                           valid_json_media_type
+                         else
+                           valid_content_type)
+                          content_type )
                   in
                   if
                     (not valid) || Result.is_error (Hash_set.strict_add seen content_type)

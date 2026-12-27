@@ -387,7 +387,7 @@ Response.json ~description:"Pet not found" (module Dto.Api_response)
 `Some text` для override или `None` для исходного описания. Подробнее —
 [описания ответов](doc/production.md#описания-ответов).
 
-Для `Request.json`, `Request.text` и `Request.binary` последний аргумент
+Для любого объявленного тела запроса последний аргумент
 handler — `Request_body.t`. Вызов `Request_body.read` возвращает `Result` в
 эффекте backend; `Request_body.reject` применяет настроенный ответ при ошибке.
 Тело и `Content-Type` проверяются только при первом чтении.
@@ -408,8 +408,7 @@ handler — `Request_body.t`. Вызов `Request_body.read` возвращае�
 `charset=utf-8` в заголовок. Для текстового запроса подходит, например,
 `Request.text ~content_type:"text/markdown" ()`. У `Response.json` допустимы
 `application/json` (по умолчанию) и конкретные типы вида `application/subtype+json`.
-Тип задаётся без параметров. Автоматического выбора по `Accept` пока нет.
-Предлагаемый API описан в [ADR 0005](doc/adr/0005-response-content-negotiation.md).
+Тип задаётся без параметров. Фиксированные ответы игнорируют `Accept`.
 
 `Request.json` по умолчанию принимает только `application/json`. Для vendor
 JSON перечислите конкретные типы через
@@ -433,6 +432,38 @@ let download zip_bytes =
 Для загрузки архива используйте `Request.binary ~content_type:"application/zip" ()`.
 В обоих случаях OpenAPI публикует выбранный тип со схемой `type: string`,
 `format: binary`. Тело целиком находится в памяти.
+
+### Кодеки приложения и выбор формата
+
+Для JSON в ядре есть Yojson. Для XML, YAML или JSON через Ezjsonm приложение
+может передать собственный модуль. Например, пусть `Pet_xml` реализует
+`Decoder.S` и `Encoder.S` для `Pet.t` с типом `application/xml`.
+
+```ocaml
+let pet_body =
+  Request.one_of (Decoder.json (module Pet)) [ Decoder.custom (module Pet_xml) ]
+;;
+
+let pet_response =
+  Response.negotiate
+    ~default:(Encoder.json (module Pet))
+    [ Encoder.custom (module Pet_xml) ]
+;;
+```
+
+Передайте `pet_body` в `accepts`, а `pet_response` в ``case `OK pet_response``.
+Обработчик читает и возвращает `Pet.t`. Входной формат определяет
+`Content-Type`, выходной выбирается независимо по `Accept`. Для одного
+пользовательского формата есть `Request.custom (module Pet_xml)` и
+`Response.custom (module Pet_xml)`. Оба работают с исходными байтами.
+
+У операции с `Response.negotiate` должен быть ровно один успешный статус
+с телом. Без `Accept` используется `~default`. Если ни один формат не подходит,
+ядро возвращает `406` до вызова обработчика. Все ответы операции получают
+`Vary: Accept`. Сигнатуры кодеков и правила выбора описаны в
+[ADR 0005](doc/adr/0005-response-content-negotiation.md).
+
+### Контекст и подключение маршрутов
 
 Если один guard или набор зависимостей используется несколькими маршрутами,
 контекст один раз прикрепляется через `Group.make_with_context`. Его тип
@@ -460,7 +491,7 @@ Opium использует отдельный шаг mount: `Compiled.app` во�
 ## Установка из GitHub
 
 Пакеты находятся в одном репозитории и требуют одинаковую версию.
-Скрипт ниже устанавливает текущий релиз `v0.5.1`, а если пакеты уже установлены —
+Скрипт ниже устанавливает текущий релиз `v0.6.0`, а если пакеты уже установлены —
 обновляет их до этой версии, предварительно заменяя существующие pin.
 Для установки всех пакетов нужен switch OCaml 5.1.1 или новее:
 
@@ -478,7 +509,7 @@ typed_endpoint_packages=(
   typed-endpoint-mapper-ppx
 )
 for package in "${typed_endpoint_packages[@]}"; do
-  opam pin add -yn "$package" 'git+https://github.com/prekel/typed-endpoint.git#v0.5.1'
+  opam pin add -yn "$package" 'git+https://github.com/prekel/typed-endpoint.git#v0.6.0'
 done
 opam install "${typed_endpoint_packages[@]}"
 ```
@@ -626,15 +657,16 @@ opam exec -- dune exec examples/petstore/servers/opium_server.exe
 | Пакеты | Минимальный OCaml | Версии HTTP-библиотек |
 | --- | --- | --- |
 | `typed-endpoint`, `typed-endpoint-ppx`, `typed-endpoint-testing` | 4.14.1 | — |
-| `typed-endpoint-opium` | 4.14.1 | Opium >= 0.17.1 и < 0.19.0 |
+| `typed-endpoint-opium` | 4.14.1 | Opium >= 0.17.1 и < 0.19.0, Cohttp >= 5.3.1 |
 | `typed-endpoint-cohttp-lwt` | 4.14.1 | cohttp-lwt >= 6.3.0; транспорт выбирает приложение |
 | `typed-endpoint-dream` | 5.1.1 | Dream 1.0.0~alpha8 |
 | `typed-endpoint-eio` | 5.1.1 | cohttp-eio 6.3.0, Eio >= 1.2 |
 
-Petstore с Opium также работает на OCaml 4.14.1. Один endpoint объявляет один
-формат request body; для JSON можно перечислить несколько конкретных media
-types с одним codec. Альтернативные форматы JSON/XML, multipart/form-data и
-streaming responses не входят в API. Подробности — в
+Petstore с Opium также работает на OCaml 4.14.1. Один endpoint может принимать
+несколько форматов через `Request.one_of` и выбирать формат ответа через
+`Response.negotiate`. Для XML приложение предоставляет свой кодек.
+Встроенная обработка `multipart/form-data` и потоковые ответы пока
+не поддерживаются. Подробности — в
 [руководстве по эксплуатации](doc/production.md).
 
 ## Разработка

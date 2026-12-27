@@ -6,6 +6,7 @@
   bug_regressions
   binary_response_test
   content_type_test
+  negotiation_test
   query_representation_test
   json_schema_test
   json_schema_dsl_test
@@ -53,6 +54,9 @@
   compile_fail/wrong_schema_mapper.ml
   compile_fail/wrong_relation_value.ml
   compile_fail/wrong_relation_body.ml
+  compile_fail/wrong_decoder.ml
+  compile_fail/wrong_encoder.ml
+  compile_fail/wrong_negotiated_payload.ml
   compile_fail/wrong_relation_snapshot.ml)
  (action
   (run
@@ -70,6 +74,9 @@
    %{dep:compile_fail/wrong_schema_mapper.ml}
    %{dep:compile_fail/wrong_relation_value.ml}
    %{dep:compile_fail/wrong_relation_body.ml}
+   %{dep:compile_fail/wrong_decoder.ml}
+   %{dep:compile_fail/wrong_encoder.ml}
+   %{dep:compile_fail/wrong_negotiated_payload.ml}
    %{dep:compile_fail/wrong_relation_snapshot.ml})))
 
 (executable

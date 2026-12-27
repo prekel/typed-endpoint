@@ -1,6 +1,12 @@
+(** Signature fixtures for request mappings that can report conversion errors. *)
+
 open! Base
+
+(** Alias used by the fixture's nested collection converter. *)
 module M = Typed_endpoint_mapper
 
+(** Exercises conversion in both directions. The reverse conversion validates
+    IDs and statuses and omits the computed display field. *)
 type t =
   { id : string
         [@mapper.from.field "project_id"]
@@ -21,7 +27,9 @@ type t =
   mapper_from { source = [%type: Deriver_domain.Input.t] }
 , mapper_into { target = [%type: Deriver_domain.Input.t]; fallible = true }]
 
+(** Exercises a fallible mapping in the source-to-DTO direction. *)
 module Checked : sig
+  (** Converts domain statuses through a result-returning field converter. *)
   type t =
     { statuses : string list
           [@mapper.from.result fun values -> Ok (List.map values ~f:string_of_status)]

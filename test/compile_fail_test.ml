@@ -60,6 +60,9 @@ let () =
     ; wrong_schema_mapper
     ; wrong_relation_value
     ; wrong_relation_body
+    ; wrong_decoder
+    ; wrong_encoder
+    ; wrong_negotiated_payload
     ; wrong_relation_snapshot
     ] ->
     let include_directories =
@@ -98,6 +101,15 @@ let () =
       ~include_directories
       ~fixture:wrong_relation_body
       ~expected:"Response.t";
+    require_failure
+      ~include_directories
+      ~fixture:wrong_decoder
+      ~expected:"string Decoder.t";
+    require_failure
+      ~include_directories
+      ~fixture:wrong_encoder
+      ~expected:"string Encoder.t";
+    require_failure ~include_directories ~fixture:wrong_negotiated_payload ~expected:"int";
     require_failure ~include_directories ~fixture:wrong_relation_snapshot ~expected:" * "
   | _ -> Stdlib.failwith "expected library interfaces and compile-fail fixtures"
 ;;

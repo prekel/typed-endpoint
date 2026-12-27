@@ -2,7 +2,7 @@
 
 (name typed-endpoint)
 
-(version 0.5.1)
+(version 0.6.0)
 
 (generate_opam_files true)
 
@@ -56,7 +56,7 @@
   (typed-endpoint (= :version))
   (typed-endpoint-testing (and (= :version) :with-test))
   base
-  cohttp
+  (cohttp (>= 5.3.1))
   lwt
   (opium (and (>= 0.17.1) (< 0.19.0)))
   uri

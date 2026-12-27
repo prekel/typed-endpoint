@@ -104,11 +104,15 @@ let query request name =
 ;;
 
 let header (request : request) name =
-  List.find_map request.headers ~f:(fun (candidate, value) ->
-    if String.Caseless.equal candidate name then
-      Some value
-    else
-      None)
+  let matches (candidate, _) = String.Caseless.equal candidate name in
+  if String.Caseless.equal name "accept" then (
+    match
+      List.filter request.headers ~f:matches
+    with
+    | [] -> None
+    | entries -> Some (String.concat ~sep:"," (List.map entries ~f:snd)))
+  else
+    Option.map (List.find request.headers ~f:matches) ~f:snd
 ;;
 
 let body_to_string ~max_bytes (request : request) =
@@ -253,6 +257,15 @@ module Backend_conformance = struct
            match result with
            | Ok body -> respond ok body
            | Error error -> Request_body.reject error)
+    ;;
+
+    let negotiated =
+      let open Typed_endpoint.Encoder in
+      endpoint
+        (get / "negotiated")
+        Request.empty
+        (Response.negotiate ~default:(binary ~encode:Fn.id ()) [ text ~encode:Fn.id () ])
+        (fun ok () () -> respond ok "selected")
     ;;
 
     let header_route =
@@ -411,6 +424,7 @@ module Backend_conformance = struct
             ~description:"Backend conformance"
             ([ vendor_json
              ; literal_braces
+             ; negotiated
              ; bounded
              ; binary
              ; typed_headers
@@ -530,6 +544,24 @@ module Backend_conformance = struct
 
     let run () =
       let%bind () = check_relation () in
+      let%bind selected =
+        H.call
+          app
+          ~headers:
+            [ "Accept", "application/octet-stream;q=0"
+            ; "ACCEPT", "application/octet-stream, text/plain"
+            ]
+          `GET
+          "/negotiated"
+      in
+      check_response selected ~status:200 ~content_type:(Some "text/plain; charset=utf-8");
+      check
+        (Option.equal String.equal (H.header selected "vary") (Some "Accept"))
+        "negotiation must vary by Accept";
+      let%bind empty = H.call app ~headers:[ "accept", "" ] `GET "/negotiated" in
+      check_response empty ~status:406 ~content_type:(Some "application/json");
+      let%bind absent = H.call app `GET "/negotiated" in
+      check_response absent ~status:200 ~content_type:(Some "application/octet-stream");
       let%bind pretty = H.call app `GET "/pretty-json" in
       check_response pretty ~status:202 ~content_type:(Some "application/json");
       let%bind pretty_body = body pretty in

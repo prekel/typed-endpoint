@@ -1,4 +1,5 @@
 (** Opium 0.17.1 and 0.18 backend for {!Typed_endpoint}.
+    Requires Cohttp 5.3.1 or later.
 
     Compiled endpoint declarations produce an immutable route collection.
     Attach it once with {!mount}; framework middleware, connection lifecycle
@@ -8,8 +9,9 @@
     Request bodies are consumed from Opium's stream at most once. The backend
     stops accumulating data as soon as the limit supplied by the endpoint is
     exceeded, so callers must not install middleware which consumes the same
-    stream first unless that middleware replaces it. Header lookup follows
-    Cohttp's case-insensitive HTTP semantics. *)
+    stream first unless that middleware replaces it. Header names are
+    case-insensitive. Lookup joins all [Accept] field lines with commas in
+    wire order. *)
 
 (** Immutable collection of routes awaiting registration with {!mount}. *)
 type app_builder

@@ -13,7 +13,8 @@ open! Base
 type app_builder
 
 (** Backend capabilities over Dream requests and responses. Bodies use Dream's
-    incoming stream, and computations keep the native Lwt effect. *)
+    incoming stream, and computations keep the native Lwt effect. Header lookup
+    joins all [Accept] field lines with commas in wire order. *)
 include
   Typed_endpoint.Backend.S
   with type req = Dream.request

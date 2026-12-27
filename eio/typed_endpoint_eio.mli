@@ -44,7 +44,9 @@ module Request : sig
       Do not retain it after the handler returns. *)
   val http : req -> Http.Request.t
 
-  (** Looks up a header using HTTP case-insensitive name comparison. *)
+  (** Looks up a header by its case-insensitive name. All [Accept] field lines
+      are joined with commas in wire order. An absent [Accept] returns [None]
+      and a single empty line returns [Some ""]. *)
   val header : req -> string -> string option
 end
 

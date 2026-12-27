@@ -92,30 +92,88 @@ let scalar_to_string codec value =
 ;;
 
 let mli =
-  {|type 'a presence = Absent | Present of 'a
+  {|(** Distinguishes a missing property from a present value, including JSON null. *)
+type 'a presence = Absent | Present of 'a
+
+(** Converts between the wire representation and its OCaml value. Decoders
+    return an error message for values outside the supported representation. *)
 type 'a codec = { decode : Yojson.Safe.t -> ('a, string) Result.t; encode : 'a -> Yojson.Safe.t }
+
+(** Accepts JSON strings without interpreting their contents. *)
 val string : string codec
+
+(** Accepts JSON integers within the signed 64-bit range. *)
 val int64 : int64 codec
+
+(** Accepts finite JSON numbers. Encoding a non-finite float raises
+    [Invalid_argument]. *)
 val number : float codec
+
+(** Accepts JSON booleans. *)
 val bool : bool codec
+
+(** Represents JSON null as [()]. *)
 val null : unit codec
+
+(** Passes through JSON values unchanged. *)
 val any : Yojson.Safe.t codec
+
+(** Represents JSON null as [None] and delegates other values to the codec. *)
 val nullable : 'a codec -> 'a option codec
+
+(** Converts the elements of a JSON array in order. *)
 val list : 'a codec -> 'a list codec
+
+(** Applies all supplied key constraints to JSON objects. Violations return
+    a decoding error or raise [Invalid_argument] during encoding. *)
 val restrict_keys : ?matches:(string -> bool) -> ?allowed:string list -> ?excluded:string list -> 'a codec -> 'a codec
+
+(** Extracts an object's fields, rejecting duplicate property names. *)
 val object_fields : Yojson.Safe.t -> ((string * Yojson.Safe.t) list, string) Result.t
+
+(** Decodes a required property and includes its name in errors. *)
 val required : (string * Yojson.Safe.t) list -> string -> 'a codec -> ('a,string) Result.t
+
+(** Decodes a property when present and returns [None] when it is missing.
+    An explicit null is passed to the codec. *)
 val optional : (string * Yojson.Safe.t) list -> string -> 'a codec -> ('a option,string) Result.t
+
+(** Uses [Absent] for a missing property and wraps a decoded value in [Present]. *)
 val presence : (string * Yojson.Safe.t) list -> string -> 'a codec -> ('a presence,string) Result.t
+
+(** Decodes properties outside the list of declared names, preserving their order. *)
 val extras : (string * Yojson.Safe.t) list -> string list -> 'a codec -> ((string * 'a) list,string) Result.t
+
+(** Checks that every property has a declared name. *)
 val closed : (string * Yojson.Safe.t) list -> string list -> (unit,string) Result.t
+
+(** Encodes a named property as a singleton field list. *)
 val field : string -> 'a codec -> 'a -> (string * Yojson.Safe.t) list
+
+(** Omits the property on [None] and encodes the value on [Some]. *)
 val optional_field : string -> 'a codec -> 'a option -> (string * Yojson.Safe.t) list
+
+(** Omits [Absent] and passes every [Present] value to the codec. *)
 val presence_field : string -> 'a codec -> 'a presence -> (string * Yojson.Safe.t) list
+
+(** Encodes additional properties. Duplicate names and collisions with declared
+    fields raise [Invalid_argument]. *)
 val encode_extras : string list -> 'a codec -> (string * 'a) list -> (string * Yojson.Safe.t) list
+
+(** Decodes parameter text as a JSON string when [string] is true and parses
+    it as JSON otherwise. *)
 val scalar : 'a codec -> string:bool -> string -> ('a,string) Result.t
+
+(** Like [scalar], with the literal ["null"] reserved for JSON null. *)
 val nullable_scalar : 'a codec -> string:bool -> string -> ('a,string) Result.t
+
+(** Converts query values using each field's declared representation. The
+    [additional] representation applies to fields omitted from [fields]. The
+    assembled JSON object is then decoded by the supplied codec. *)
 val query_object : 'a codec -> fields:(string * [ `String | `Json ]) list -> additional:[ `String | `Json ] -> (string * string) list -> ('a,string) Result.t
+
+(** Encodes parameter text as the raw value of a JSON string or the serialized
+    JSON representation of any other value. *)
 val scalar_to_string : 'a codec -> 'a -> string
 |}
 ;;

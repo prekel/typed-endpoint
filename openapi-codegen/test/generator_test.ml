@@ -55,6 +55,18 @@ let print_error = function
   | Error es -> List.iter es ~f:(fun e -> Stdlib.print_endline (G.Diagnostic.to_string e))
 ;;
 
+let%expect_test "generated interfaces document the wire and handler contracts" =
+  let files = generate (json {|{"type":"string"}|}) |> require in
+  List.iter
+    [ "support.mli", "(** Distinguishes a missing property"
+    ; "dto.mli", "(** JSON decoder and encoder used by the generated server."
+    ; "operations.mli", "(** One case per declared HTTP status"
+    ; "server.mli", "(** Builds typed route groups"
+    ]
+    ~f:(fun (path, substring) ->
+      assert (String.is_substring (output files path) ~substring))
+;;
+
 let%expect_test "declarative names and identities use arbitrary fields" =
   let c =
     config

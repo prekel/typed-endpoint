@@ -4,11 +4,8 @@
 
 open! Base
 
-(** Immutable request captured by the deterministic in-memory backend. It owns
-    its request and response strings and models only the boundary required by
-    {!Typed_endpoint.Backend.S}; framework middleware, streaming, and connection
-    behavior belong in adapter tests. Header lookup is case-insensitive and
-    request-body byte limits are enforced before payload decoding. *)
+(** Immutable request with buffered body and case-insensitive header lookup.
+    The backend checks the request-body byte limit before payload decoding. *)
 type request
 
 (** Fully buffered response captured by the in-memory backend. *)
@@ -28,9 +25,11 @@ include
 
 (** Request construction and inspection helpers. *)
 module Request : sig
-  (** Creates a complete in-memory request. [target] may contain both a path and
-      query string. Duplicate headers are preserved in insertion order; lookup
-      returns the first matching name. *)
+  (** Creates an in-memory request. [target] may include a query string.
+      [headers] and [body] default to empty values. Header lookup joins
+      [Accept] lines with commas in insertion order and returns the first
+      match for other names. An absent [Accept] returns [None] and a single
+      empty line returns [Some ""]. *)
   val v
     :  ?headers:(string * string) list
     -> ?body:string
@@ -96,7 +95,8 @@ module Backend_conformance : sig
     (** Backend under test. *)
     module Backend : Typed_endpoint.Backend.S
 
-    (** Compiles and dispatches a request using the backend under test. *)
+    (** Dispatches a request through compiled routes. Preserve repeated
+        header lines in their supplied order, including empty values. *)
     val call
       :  Backend.app_builder
       -> ?headers:(string * string) list
@@ -117,8 +117,9 @@ module Backend_conformance : sig
 
   (** Test suite generated for one adapter harness. *)
   module Make (H : Harness) : sig
-    (** Runs bounded-body, representation, routing, decode-error, typed-header,
-        duplicate-query, and declaration-order checks. *)
+    (** Runs checks for content negotiation, bounded bodies, response encoding,
+        routing and declaration order, decode errors, typed headers, duplicate
+        query parameters, and typed relations. *)
     val run : unit -> unit H.Backend.io
   end
 end

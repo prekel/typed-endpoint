@@ -777,6 +777,139 @@ module Default_decode_error_payload = struct
   ;;
 end
 
+let default_json_content_type = "application/json"
+let default_text_content_type = "text/plain"
+let default_binary_content_type = "application/octet-stream"
+
+module Decoder = struct
+  module type S = sig
+    type t
+
+    val content_type : string
+    val schema : t Json_schema.t
+    val decode : string -> (t, string) Result.t
+  end
+
+  type 'a t =
+    { contract : Contract.decoder
+    ; metadata : Documentation.t
+    ; decode : string -> ('a, Decode_error.t) Result.t
+    }
+
+  let invalid_body error = Decode_error.Invalid_body { error }
+
+  let custom (type a) (module D : S with type t = a) =
+    { contract =
+        { schema = contract_schema D.schema
+        ; media_types = [ String.lowercase D.content_type ]
+        ; json = false
+        }
+    ; metadata = documentation_of_schema D.schema
+    ; decode = (fun body -> Result.map_error (D.decode body) ~f:invalid_body)
+    }
+  ;;
+
+  let json
+        (type a)
+        ?(media_types = [ default_json_content_type ])
+        (module D : Request_payload.S with type t = a)
+    =
+    let decode body =
+      match Yojson.Safe.from_string body with
+      | exception Yojson.Json_error error -> Error (Decode_error.Invalid_json { error })
+      | json -> Result.map_error (D.of_yojson json) ~f:invalid_body
+    in
+    { contract =
+        { schema = contract_schema D.t_jsonschema
+        ; media_types = List.map media_types ~f:String.lowercase
+        ; json = true
+        }
+    ; metadata = documentation_of_schema D.t_jsonschema
+    ; decode
+    }
+  ;;
+
+  let map decoder ~f =
+    { decoder with decode = (fun body -> Result.map (decoder.decode body) ~f) }
+  ;;
+end
+
+module Encoder = struct
+  module type S = sig
+    type t
+
+    val content_type : string
+    val schema : t Json_schema.t
+    val encode : t -> string
+  end
+
+  type 'a t =
+    { content : Contract.response_content
+    ; metadata : Documentation.t
+    ; encode : 'a -> string
+    }
+
+  let structured
+        (type a)
+        ~json
+        ~content_type
+        ~(schema : a Json_schema.t)
+        ~(encode : a -> string)
+    =
+    { content =
+        Structured
+          { content_type = String.lowercase content_type
+          ; schemas = [ contract_schema schema ]
+          ; json
+          }
+    ; metadata = documentation_of_schema schema
+    ; encode
+    }
+  ;;
+
+  let custom (type a) (module E : S with type t = a) =
+    structured ~json:false ~content_type:E.content_type ~schema:E.schema ~encode:E.encode
+  ;;
+
+  let json
+        (type a)
+        ?(content_type = default_json_content_type)
+        (module E : Response_payload.S with type t = a)
+    =
+    structured ~json:true ~content_type ~schema:E.t_jsonschema ~encode:(fun value ->
+      E.to_yojson value |> Yojson.Safe.to_string)
+  ;;
+
+  let text ?(content_type = default_text_content_type) ~encode () =
+    { content = Text (String.lowercase content_type)
+    ; metadata = Documentation.v ~description:"" ()
+    ; encode
+    }
+  ;;
+
+  let binary ?(content_type = default_binary_content_type) ~encode () =
+    { content = Binary (String.lowercase content_type)
+    ; metadata = Documentation.v ~description:"" ()
+    ; encode
+    }
+  ;;
+
+  let offer encoder : Accept.offer =
+    match encoder.content with
+    | Text media_type -> { media_type; utf8 = true }
+    | Binary media_type | Structured { content_type = media_type; _ } ->
+      { media_type; utf8 = false }
+  ;;
+
+  let content_type encoder =
+    let { Accept.media_type; utf8 } = offer encoder in
+    if utf8 then
+      media_type ^ "; charset=utf-8"
+    else
+      media_type
+  ;;
+end
+
 module Make (B : Backend.S) = struct
   module Io = B.Io
   open Io.Let_syntax
@@ -903,15 +1036,11 @@ module Make (B : Backend.S) = struct
     ; cases : int list
     }
 
-  let default_json_content_type = "application/json"
-  let default_text_content_type = "text/plain"
-  let default_binary_content_type = "application/octet-stream"
-
   module Response = struct
     type _ payload =
       | Json : string * (module Response_payload.S with type t = 'a) -> 'a payload
-      | Text : string -> string payload
-      | Binary : string -> string payload
+      | Encoded : 'a Encoder.t -> 'a payload
+      | Negotiated : 'a Encoder.t list -> 'a payload
       | Empty : unit payload
 
     type _ t =
@@ -940,21 +1069,33 @@ module Make (B : Backend.S) = struct
       Payload { payload = Json (String.lowercase content_type, (module P)); metadata }
     ;;
 
-    let text ?(content_type = default_text_content_type) ?(description = "") () : string t
-      =
-      Payload
-        { payload = Text (String.lowercase content_type)
-        ; metadata = Documentation.v ~description ()
-        }
+    let encoded ?description (encoder : _ Encoder.t) payload =
+      let metadata = encoder.metadata in
+      let description = Option.value description ~default:metadata.description in
+      Payload { payload; metadata = { metadata with description } }
     ;;
 
-    let binary ?(content_type = default_binary_content_type) ?(description = "") ()
-      : string t
-      =
-      Payload
-        { payload = Binary (String.lowercase content_type)
-        ; metadata = Documentation.v ~description ()
-        }
+    let fixed ?description encoder = encoded ?description encoder (Encoded encoder)
+    let custom ?description codec = fixed ?description (Encoder.custom codec)
+
+    let negotiate ?description ~default others =
+      encoded ?description default (Negotiated (default :: others))
+    ;;
+
+    let text ?content_type ?description () =
+      fixed ?description (Encoder.text ?content_type ~encode:Fn.id ())
+    ;;
+
+    let binary ?content_type ?description () =
+      fixed ?description (Encoder.binary ?content_type ~encode:Fn.id ())
+    ;;
+
+    let rec offers : type a. a t -> Accept.offer list option = function
+      | With_header (_, response) -> offers response
+      | With_link (_, _, response) | With_relation (_, response) -> offers response
+      | Payload { payload = Negotiated encoders; _ } ->
+        Some (List.map encoders ~f:Encoder.offer)
+      | Payload _ -> None
     ;;
 
     let empty ?(description = "") () : unit t =
@@ -1047,10 +1188,10 @@ module Make (B : Backend.S) = struct
 
     type _ spec =
       | Empty : unit spec
-      | JSON :
-          { payload : (module Request_payload.S with type t = 'a)
+      | Decoded :
+          { decoders : 'a Decoder.t list
+          ; metadata : Documentation.t
           ; max_body_bytes : int
-          ; media_types : string list
           }
           -> 'a Request_body.t spec
       | Text :
@@ -1077,22 +1218,23 @@ module Make (B : Backend.S) = struct
 
     let empty ~app_limit:_ = Empty
 
-    let json
-          (type a)
-          ?max_body_bytes
-          ?(media_types = [ default_json_content_type ])
-          (module R : Request_payload.S with type t = a)
-          ~app_limit
-      : a Request_body.t spec
-      =
-      JSON
-        { payload = (module R)
+    let one_of ?max_body_bytes (first : _ Decoder.t) others ~app_limit =
+      Decoded
+        { decoders = first :: others
+        ; metadata = first.metadata
         ; max_body_bytes = body_limit ~app_limit ~max_body_bytes
-        ; media_types =
-            List.dedup_and_sort
-              (List.map media_types ~f:String.lowercase)
-              ~compare:String.compare
         }
+    ;;
+
+    let custom ?max_body_bytes codec = one_of ?max_body_bytes (Decoder.custom codec) []
+
+    let json ?max_body_bytes ?media_types codec =
+      (* Preserve the original set semantics of Request.json. *)
+      let media_types =
+        Option.map media_types ~f:(fun types ->
+          List.dedup_and_sort (List.map types ~f:String.lowercase) ~compare:String.compare)
+      in
+      one_of ?max_body_bytes (Decoder.json ?media_types codec) []
     ;;
 
     let text
@@ -1496,31 +1638,35 @@ module Make (B : Backend.S) = struct
     | `Other method_ -> String.uppercase method_
   ;;
 
-  let rec apply_path : type h f. (h, f) path -> h -> B.req -> (f, Decode_error.t) Result.t
+  (* Even partial application may run user code. Decode in declaration order
+     and defer all applications until the request passes negotiation. *)
+  let rec decode_path
+    : type h f. (h, f) path -> B.req -> (h -> f, Decode_error.t) Result.t
     =
-    fun pattern handler req0 ->
+    fun pattern req0 ->
+    let open Result.Let_syntax in
+    let with_argument value rest =
+      let%map apply_rest = decode_path rest req0 in
+      fun handler -> apply_rest (handler value)
+    in
     match pattern with
-    | End -> Ok handler
-    | Static (_seg, rest) -> apply_path rest handler req0
+    | End -> Ok Fn.id
+    | Static (_seg, rest) -> decode_path rest req0
     | Param (name, { decoder = (module P); _ }, rest) ->
       let raw = B.param req0 name in
       (match P.of_string raw with
        | Error error ->
          Error
            (Decode_error.Invalid_parameter { source = `Path; name; value = raw; error })
-       | Ok v ->
-         let handler' = handler v in
-         apply_path rest handler' req0)
+       | Ok value -> with_argument value rest)
     | Query (name, codec, rest) ->
-      let open Result.Let_syntax in
       let%bind value = parse_query ~name codec req0 in
-      apply_path rest (handler value) req0
+      with_argument value rest
     | QueryReq (name, codec, rest) ->
-      let open Result.Let_syntax in
       let%bind value = parse_query ~name codec req0 in
       (match value with
        | None -> Error (Decode_error.Missing_parameter { source = `Query; name })
-       | Some value -> apply_path rest (handler value) req0)
+       | Some value -> with_argument value rest)
     | Request_header (header, rest) ->
       let name = Header.name header in
       (match header with
@@ -1533,17 +1679,17 @@ module Make (B : Backend.S) = struct
                Error
                  (Decode_error.Invalid_parameter
                     { source = `Header; name; value = raw; error })
-             | Ok value -> apply_path rest (handler value) req0))
+             | Ok value -> with_argument value rest))
        | Header.Optional { codec = (module H); _ } ->
          (match B.header req0 name with
-          | None -> apply_path rest (handler None) req0
+          | None -> with_argument None rest
           | Some raw ->
             (match H.of_string raw with
              | Error error ->
                Error
                  (Decode_error.Invalid_parameter
                     { source = `Header; name; value = raw; error })
-             | Ok value -> apply_path rest (handler (Some value)) req0)))
+             | Ok value -> with_argument (Some value) rest)))
   ;;
 
   let media_type request =
@@ -1577,35 +1723,24 @@ module Make (B : Backend.S) = struct
       string_request_body req0 ~max_body_bytes ~content_type
     | Request.Binary { max_body_bytes; content_type; _ } ->
       string_request_body req0 ~max_body_bytes ~content_type
-    | Request.JSON { payload = (module Rq); max_body_bytes; media_types } ->
+    | Request.Decoded { decoders; max_body_bytes; _ } ->
       Request_body.create (fun () ->
         let actual = media_type req0 in
-        if
-          not
-            (Option.value_map
-               actual
-               ~default:false
-               ~f:(List.mem media_types ~equal:String.equal))
-        then
-          return
-            (Error
-               (Decode_error.Unsupported_media_type { expected = media_types; actual }))
-        else (
-          let%bind body = B.body_to_string ~max_bytes:max_body_bytes req0 in
-          match body with
-          | Error `Too_large ->
-            return (Error (Decode_error.Body_too_large { max_bytes = max_body_bytes }))
-          | Ok body ->
-            let json =
-              try Ok (Yojson.Safe.from_string body) with
-              | Yojson.Json_error error -> Error error
-            in
-            (match json with
-             | Error error -> return (Error (Decode_error.Invalid_json { error }))
-             | Ok json ->
-               (match Rq.of_yojson json with
-                | Ok value -> return (Ok value)
-                | Error error -> return (Error (Decode_error.Invalid_body { error }))))))
+        let decoder =
+          Option.bind actual ~f:(fun media_type ->
+            List.find decoders ~f:(fun d ->
+              List.mem d.contract.media_types media_type ~equal:String.equal))
+        in
+        match decoder with
+        | None ->
+          let expected = List.concat_map decoders ~f:(fun d -> d.contract.media_types) in
+          return (Error (Decode_error.Unsupported_media_type { expected; actual }))
+        | Some decoder ->
+          let%map body = B.body_to_string ~max_bytes:max_body_bytes req0 in
+          (match body with
+           | Error `Too_large ->
+             Error (Decode_error.Body_too_large { max_bytes = max_body_bytes })
+           | Ok body -> decoder.decode body))
   ;;
 
   let validate_response_header name value =
@@ -1635,9 +1770,16 @@ module Make (B : Backend.S) = struct
       Option.map value ~f:(fun value -> validate_response_header name (H.to_string value))
   ;;
 
-  let respond_ok_with_status : type a. status:Status.t -> a Response.t -> a -> B.resp B.io
+  let respond_ok_with_status
+    : type a.
+      headers:(string * string) list
+      -> ?selected:string
+      -> status:Status.t
+      -> a Response.t
+      -> a
+      -> B.resp B.io
     =
-    fun ~status spec value ->
+    fun ~headers ?selected ~status spec value ->
     let rec render : type a. (string * string) list -> a Response.t -> a -> B.resp B.io =
       fun headers spec value ->
       match spec with
@@ -1653,12 +1795,21 @@ module Make (B : Backend.S) = struct
         in
         (match payload with
          | Response.Empty -> B.respond ~status ~headers ~body:"" ()
-         | Response.Text content_type -> send (content_type ^ "; charset=utf-8") value
-         | Response.Binary content_type -> send content_type value
+         | Response.Encoded encoder ->
+           send (Encoder.content_type encoder) (encoder.encode value)
+         | Response.Negotiated encoders ->
+           (* Compilation permits exactly one negotiated case. The selection
+              was made from its encoders before this request's handler ran. *)
+           let media_type = Option.value_exn selected in
+           let encoder =
+             List.find_exn encoders ~f:(fun encoder ->
+               String.equal (Encoder.offer encoder).media_type media_type)
+           in
+           send (Encoder.content_type encoder) (encoder.encode value)
          | Response.Json (content_type, (module P)) ->
            send content_type (P.to_yojson value |> Yojson.Safe.to_string))
     in
-    render [] spec value
+    render headers spec value
   ;;
 
   let status_of_decode_error : Decode_error.t -> Status.client_error = function
@@ -1671,10 +1822,11 @@ module Make (B : Backend.S) = struct
     | Body_too_large _ -> `Request_entity_too_large
   ;;
 
-  let render_decode_error_response (policy : Decode_error_response.t) error =
+  let render_decode_error_response ~headers (policy : Decode_error_response.t) error =
     let status = status_of_decode_error error in
     let (Decode_error_response.Case selected) = policy.select status in
     respond_ok_with_status
+      ~headers
       ~status:(status :> Status.t)
       selected.response
       (selected.map error)
@@ -1725,9 +1877,9 @@ module Make (B : Backend.S) = struct
       response_case_list left @ response_case_list right
   ;;
 
-  let render_reply b ~decode_error_policy = function
+  let render_reply b ~headers ~selected ~decode_error_policy = function
     | Response.Decode_error_reply error ->
-      render_decode_error_response decode_error_policy error
+      render_decode_error_response ~headers decode_error_policy error
     | Response.Reply (returned, value) ->
       let declared = response_case_list b.responses in
       let declared_ids, declared_statuses =
@@ -1749,14 +1901,19 @@ module Make (B : Backend.S) = struct
        | Ok () -> ()
        | Error { Runtime.meth; path; status; declared } ->
          raise (Runtime_error (Undeclared_response_case { meth; path; status; declared })));
-      respond_ok_with_status ~status:(returned.status :> Status.t) returned.response value
+      respond_ok_with_status
+        ~headers
+        ?selected
+        ~status:(returned.status :> Status.t)
+        returned.response
+        value
   ;;
 
-  let render_context_rejection (Context.Rejected { status; response; error })
+  let render_context_rejection ~headers (Context.Rejected { status; response; error })
     : B.resp B.io
     =
     let status = (status :> Status.t) in
-    respond_ok_with_status ~status response error
+    respond_ok_with_status ~headers ~status response error
   ;;
 
   let parameter_name key =
@@ -1885,12 +2042,11 @@ module Make (B : Backend.S) = struct
         Text_body { metadata; max_body_bytes; content_type }
       | Request.Binary { metadata; max_body_bytes; content_type } ->
         Binary_body { metadata; max_body_bytes; content_type }
-      | Request.JSON { payload = (module Rq); max_body_bytes; media_types } ->
-        Json_body
-          { schema = contract_schema Rq.t_jsonschema
-          ; metadata = documentation_of_schema Rq.t_jsonschema
+      | Request.Decoded { decoders; max_body_bytes; metadata } ->
+        Decoded_body
+          { decoders = List.map decoders ~f:(fun d -> d.contract)
+          ; metadata
           ; max_body_bytes
-          ; media_types
           }
     ;;
 
@@ -1928,18 +2084,16 @@ module Make (B : Backend.S) = struct
             :: payload.headers
         }
       | Response.Payload { payload; metadata } ->
+        let spec ?(negotiated = false) content =
+          { Contract.metadata; negotiated; content; headers = []; links = [] }
+        in
         (match payload with
-         | Response.Empty -> { metadata; content = []; headers = []; links = [] }
-         | Response.Text content_type ->
-           { metadata; content = [ Text content_type ]; headers = []; links = [] }
-         | Response.Binary content_type ->
-           { metadata; content = [ Binary content_type ]; headers = []; links = [] }
+         | Response.Empty -> spec []
+         | Response.Encoded encoder -> spec [ encoder.content ]
+         | Response.Negotiated encoders ->
+           spec ~negotiated:true (List.map encoders ~f:(fun e -> e.content))
          | Response.Json (content_type, (module P)) ->
-           { metadata
-           ; content = [ Json (content_type, [ contract_schema P.t_jsonschema ]) ]
-           ; headers = []
-           ; links = []
-           })
+           spec [ (Encoder.json ~content_type (module P)).content ])
     ;;
 
     let response_specs_of_decode_error
@@ -2051,7 +2205,7 @@ module Make (B : Backend.S) = struct
       | Request.Empty -> []
       | Request.Text _ -> [ `Request_entity_too_large; `Unsupported_media_type ]
       | Request.Binary _ -> [ `Request_entity_too_large; `Unsupported_media_type ]
-      | Request.JSON _ ->
+      | Request.Decoded _ ->
         [ `Bad_request; `Request_entity_too_large; `Unsupported_media_type ]
     ;;
 
@@ -2321,6 +2475,11 @@ module Make (B : Backend.S) = struct
           ; path : string
           ; media_types : string list
           }
+      | Invalid_negotiation of
+          { meth : string
+          ; path : string
+          ; reason : string
+          }
       | Invalid_content_type of
           { meth : string
           ; path : string
@@ -2482,24 +2641,46 @@ module Make (B : Backend.S) = struct
     in
     let path_str = path_to_string b.pattern in
     let resolve_decode_error inherited = Option.value b.decode_error ~default:inherited in
-    let render_decode_error inherited error =
-      render_decode_error_response (resolve_decode_error inherited) error
-    in
     let params = route_parameters b.pattern in
     let cases = response_case_list b.responses in
     let case_ids = List.map cases ~f:(fun (Response.Declared_case case) -> case.id) in
+    let offers =
+      List.find_map cases ~f:(fun (Response.Declared_case case) ->
+        Response.offers case.response)
+    in
+    let headers =
+      if Option.is_some offers then
+        [ "Vary", "Accept" ]
+      else
+        []
+    in
     let wrapped inherited catalogue (req0 : B.req) : B.resp B.io =
       let scope = { request = req0; params; catalogue; cases = case_ids } in
+      let decode_error_policy = resolve_decode_error inherited in
       let%bind context_result = b.context.resolve scope in
       match context_result with
-      | Error rejection -> render_context_rejection rejection
+      | Error rejection -> render_context_rejection ~headers rejection
       | Ok context ->
-        (match apply_path b.pattern f req0 with
-         | Error error -> render_decode_error inherited error
-         | Ok f' ->
-           let body = request_argument b.request req0 in
-           let%bind r = b.invoke f' context body in
-           render_reply b ~decode_error_policy:(resolve_decode_error inherited) r)
+        (match decode_path b.pattern req0 with
+         | Error error -> render_decode_error_response ~headers decode_error_policy error
+         | Ok apply_arguments ->
+           let invoke selected =
+             let body = request_argument b.request req0 in
+             let%bind r = b.invoke (apply_arguments f) context body in
+             render_reply b ~headers ~selected ~decode_error_policy r
+           in
+           (match offers with
+            | None -> invoke None
+            | Some offers ->
+              (match Accept.select offers (B.header req0 "accept") with
+               | Some _ as selected -> invoke selected
+               | None ->
+                 let available = List.map offers ~f:(fun offer -> offer.media_type) in
+                 respond_ok_with_status
+                   ~headers
+                   ~status:`Not_acceptable
+                   (Response.json (module Accept.Not_acceptable))
+                   { available })))
     in
     let decode_statuses = Openapi_adapter.decode_statuses b.pattern b.request in
     let contract inherited =

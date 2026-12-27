@@ -81,7 +81,13 @@ let query (request : req) name =
       None)
 ;;
 
-let header request name = Cohttp.Header.get (Cohttp.Request.headers request.request) name
+let header request name =
+  let headers = Cohttp.Request.headers request.request in
+  if String.Caseless.equal name "accept" then
+    Cohttp.Header.get_multi_concat headers name
+  else
+    Cohttp.Header.get headers name
+;;
 
 let body_to_string ~max_bytes (request : req) =
   let buffer = Buffer.create (Int.max 0 (Int.min max_bytes 4096)) in

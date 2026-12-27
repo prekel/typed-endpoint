@@ -232,7 +232,8 @@ val array
   -> unit
   -> 'a array t
 
-(** Builds an array schema indexed by an OCaml list. *)
+(** Builds an array schema indexed by an OCaml list. Item, occurrence, and
+    definition handling follow {!array}. *)
 val list
   :  ?min_items:int
   -> ?max_items:int
@@ -480,7 +481,8 @@ module Deriver : sig
   (** Adds an inclusive numeric upper bound. *)
   val with_maximum_number : float -> 'a t -> 'a t
 
-  (** Adds string length bounds. Supplied bounds must be non-negative. *)
+  (** Adds string length annotations. Generated code supplies non-negative
+      bounds. Omitted bounds retain any existing annotations. *)
   val with_string_lengths : ?minimum:int -> ?maximum:int -> 'a t -> 'a t
 
   (** Adds a default JSON value after validating that it contains only JSON

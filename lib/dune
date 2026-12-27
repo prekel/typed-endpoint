@@ -2,6 +2,7 @@
  (name typed_endpoint)
  (public_name typed-endpoint)
  (private_modules
+  accept
   builder
   contract
   json_schema

@@ -12,7 +12,11 @@ let pp_strings fmt values =
   pp fmt "@[<hov 1>[%a]@]" (pp_list ~sep:";@ " (fun fmt s -> pp fmt "%S" s)) values
 ;;
 
-let pp_module ~signature fmt name body =
+let pp_doc fmt doc = pp fmt "(** %s *)@," doc
+
+let pp_module ?doc ~signature fmt name body =
+  if signature then
+    Option.iter doc ~f:(pp_doc fmt);
   pp
     fmt
     "@[<v 2>module %s %s@,%t@]@,end"
@@ -325,10 +329,17 @@ let pp_dto_ml fmt (n : node) =
 ;;
 
 let pp_dto_mli fmt (n : node) =
-  pp_module ~signature:true fmt n.name (fun fmt ->
-    pp fmt "@[<v>type t = %a@]@,@," pp_declaration n;
-    pp fmt "val codec : t Support.codec@,";
-    pp fmt "include Typed_endpoint.Json_payload.S with type t := t")
+  pp_module
+    ~doc:"Wire type and JSON serialization for one schema in the input contract."
+    ~signature:true
+    fmt
+    n.name
+    (fun fmt ->
+       pp_doc fmt "OCaml representation shared by the codec and the exported schema.";
+       pp fmt "@[<v>type t = %a@]@,@," pp_declaration n;
+       pp_doc fmt "JSON decoder and encoder used by the generated server.";
+       pp fmt "val codec : t Support.codec@,@,";
+       pp fmt "include Typed_endpoint.Json_payload.S with type t := t")
 ;;
 
 let pp_parameter_type fmt (p : parameter) =
@@ -358,31 +369,61 @@ let pp_response_type fmt r =
 ;;
 
 let pp_operation ~signature fmt o =
-  pp_module ~signature fmt o.name (fun fmt ->
-    pp_module ~signature fmt "Request" (fun fmt ->
-      pp fmt "type t = ";
-      if List.is_empty o.params && Option.is_none o.body then
-        pp fmt "unit"
-      else (
-        pp fmt "@[<hov 2>{ %a" (pp_list ~sep:";@ " pp_parameter_field) o.params;
-        Option.iter o.body ~f:(fun n ->
-          if not (List.is_empty o.params) then
-            pp fmt ";@ ";
-          pp fmt "body : %a" pp_dto_type n);
-        pp fmt " }@]"));
-    pp fmt "@,@,";
-    List.iter o.responses ~f:(fun r ->
-      pp_module ~signature fmt (Stdlib.Printf.sprintf "Response_%d" r.status) (fun fmt ->
-        pp fmt "type t = %a" pp_response_type r);
-      pp fmt "@,@,");
-    pp_module ~signature fmt "Response" (fun fmt ->
-      pp fmt "@[<v>type t =@,";
-      pp_list
-        ~sep:"@,"
-        (fun fmt r -> pp fmt "| Status_%d of Response_%d.t" r.status r.status)
-        fmt
-        o.responses;
-      pp fmt "@]"))
+  pp_module
+    ~doc:"Types used by the handler for this operation."
+    ~signature
+    fmt
+    o.name
+    (fun fmt ->
+       pp_module
+         ~doc:"Input available after successful decoding."
+         ~signature
+         fmt
+         "Request"
+         (fun fmt ->
+            if signature then
+              pp_doc
+                fmt
+                "Decoded parameters and body. Operations with no inputs use [unit].";
+            pp fmt "type t = ";
+            if List.is_empty o.params && Option.is_none o.body then
+              pp fmt "unit"
+            else (
+              pp fmt "@[<hov 2>{ %a" (pp_list ~sep:";@ " pp_parameter_field) o.params;
+              Option.iter o.body ~f:(fun n ->
+                if not (List.is_empty o.params) then
+                  pp fmt ";@ ";
+                pp fmt "body : %a" pp_dto_type n);
+              pp fmt " }@]"));
+       pp fmt "@,@,";
+       List.iter o.responses ~f:(fun r ->
+         pp_module
+           ~doc:(Stdlib.Printf.sprintf "Payload for HTTP status %d." r.status)
+           ~signature
+           fmt
+           (Stdlib.Printf.sprintf "Response_%d" r.status)
+           (fun fmt ->
+              if signature then
+                pp_doc
+                  fmt
+                  "Response body and any declared headers. An absent body has type [unit].";
+              pp fmt "type t = %a" pp_response_type r);
+         pp fmt "@,@,");
+       pp_module
+         ~doc:"Result returned by the operation handler."
+         ~signature
+         fmt
+         "Response"
+         (fun fmt ->
+            if signature then
+              pp_doc fmt "One case per declared HTTP status, carrying its typed payload.";
+            pp fmt "@[<v>type t =@,";
+            pp_list
+              ~sep:"@,"
+              (fun fmt r -> pp fmt "| Status_%d of Response_%d.t" r.status r.status)
+              fmt
+              o.responses;
+            pp fmt "@]"))
 ;;
 
 let pp_described_schema description fmt n =
@@ -739,60 +780,87 @@ let pp_config fmt root =
 
 let pp_group ~signature operations fmt group =
   let ops = List.filter operations ~f:(fun o -> String.equal o.group group) in
-  pp_module ~signature fmt group (fun fmt ->
-    if signature then
-      pp fmt "val openapi_config : Typed_endpoint.Openapi.Config.t"
-    else
-      pp_config fmt (List.hd_exn ops).source_document;
-    pp fmt "@,@,";
-    pp_module ~signature fmt "Handlers" (fun fmt ->
-      pp
-        fmt
-        "@[<hov 2>type 'context t = { %a }@]"
-        (pp_list ~sep:";@ " (fun fmt o ->
-           pp
-             fmt
-             "%s : 'context -> Operations.%s.Request.t -> Operations.%s.Response.t B.io"
-             (fn o)
-             o.name
-             o.name))
-        ops);
-    pp fmt "@,@,";
-    let hooks =
-      List.concat_map ops ~f:(fun o -> List.map o.errors ~f:(fun status -> o, status))
-    in
-    pp_module ~signature fmt "Decode_errors" (fun fmt ->
-      match hooks with
-      | [] -> pp fmt "type t = unit"
-      | _ ->
-        pp
-          fmt
-          "@[<hov 2>type t = { %a }@]"
-          (pp_list ~sep:";@ " (fun fmt (o, status) ->
-             pp
-               fmt
-               "%s : Typed_endpoint.Decode_error.t -> Operations.%s.Response_%d.t"
-               (errors_name o status)
-               o.name
-               status))
-          hooks);
-    pp fmt "@,@,";
-    if signature then
-      pp
-        fmt
-        "val groups : context:'context Endpoint.Context.t -> decode_errors:Decode_errors.t -> 'context Handlers.t -> Endpoint.Group.t list"
-    else (
-      pp
-        fmt
-        "@[<v 2>let groups ~context ~(decode_errors : Decode_errors.t) (handlers : 'context Handlers.t) =@,";
-      if List.is_empty hooks then
-        pp fmt "let _ = decode_errors in@,";
-      pp_list ~sep:"@,@," pp_route fmt ops;
-      pp
-        fmt
-        "@,@,@[<hov 2>[Group.make_with_context ~context [%a]]@]@]"
-        (pp_list ~sep:";@ " (fun fmt o -> pp fmt "route_%s" (fn o)))
-        ops))
+  pp_module
+    ~doc:"Route bindings for one generated group."
+    ~signature
+    fmt
+    group
+    (fun fmt ->
+       if signature then (
+         pp_doc fmt "Document metadata from the first source in this group.";
+         pp fmt "val openapi_config : Typed_endpoint.Openapi.Config.t")
+       else
+         pp_config fmt (List.hd_exn ops).source_document;
+       pp fmt "@,@,";
+       pp_module
+         ~doc:"Application callbacks for operations in this group."
+         ~signature
+         fmt
+         "Handlers"
+         (fun fmt ->
+            if signature then
+              pp_doc
+                fmt
+                "Each callback receives the group context and the decoded operation request.";
+            pp
+              fmt
+              "@[<hov 2>type 'context t = { %a }@]"
+              (pp_list ~sep:";@ " (fun fmt o ->
+                 pp
+                   fmt
+                   "%s : 'context -> Operations.%s.Request.t -> Operations.%s.Response.t B.io"
+                   (fn o)
+                   o.name
+                   o.name))
+              ops);
+       pp fmt "@,@,";
+       let hooks =
+         List.concat_map ops ~f:(fun o -> List.map o.errors ~f:(fun status -> o, status))
+       in
+       pp_module
+         ~doc:"Mappings for framework-independent request decoding failures."
+         ~signature
+         fmt
+         "Decode_errors"
+         (fun fmt ->
+            if signature then
+              pp_doc
+                fmt
+                "Each mapping builds the declared payload for a decode-error status. Use [()] when no mappings are required.";
+            match hooks with
+            | [] -> pp fmt "type t = unit"
+            | _ ->
+              pp
+                fmt
+                "@[<hov 2>type t = { %a }@]"
+                (pp_list ~sep:";@ " (fun fmt (o, status) ->
+                   pp
+                     fmt
+                     "%s : Typed_endpoint.Decode_error.t -> Operations.%s.Response_%d.t"
+                     (errors_name o status)
+                     o.name
+                     status))
+                hooks);
+       pp fmt "@,@,";
+       if signature then (
+         pp_doc
+           fmt
+           "Builds typed route groups from the supplied context, error mappings, and handlers.";
+         pp
+           fmt
+           "val groups : context:'context Endpoint.Context.t -> decode_errors:Decode_errors.t -> 'context Handlers.t -> Endpoint.Group.t list")
+       else (
+         pp
+           fmt
+           "@[<v 2>let groups ~context ~(decode_errors : Decode_errors.t) (handlers : 'context Handlers.t) =@,";
+         if List.is_empty hooks then
+           pp fmt "let _ = decode_errors in@,";
+         pp_list ~sep:"@,@," pp_route fmt ops;
+         pp
+           fmt
+           "@,@,@[<hov 2>[Group.make_with_context ~context [%a]]@]@]"
+           (pp_list ~sep:";@ " (fun fmt o -> pp fmt "route_%s" (fn o)))
+           ops))
 ;;
 
 let pp_server ~signature root operations fmt () =
@@ -802,8 +870,10 @@ let pp_server ~signature root operations fmt () =
       ~compare:String.compare
   in
   pp fmt "@[<v>";
-  if signature then
-    pp fmt "val openapi_config : Typed_endpoint.Openapi.Config.t@,@,"
+  if signature then (
+    pp_doc fmt "Document metadata from the first source, ordered by source name.";
+    pp fmt "val openapi_config : Typed_endpoint.Openapi.Config.t@,@,";
+    pp_doc fmt "Specializes route bindings to the selected backend.")
   else
     pp fmt "open! Typed_endpoint@,@,%a@,@," pp_config root;
   pp
@@ -813,8 +883,9 @@ let pp_server ~signature root operations fmt () =
        ": sig"
      else
        "= struct");
-  if signature then
-    pp fmt "module Endpoint : module type of Typed_endpoint.Make (B)@,@,"
+  if signature then (
+    pp_doc fmt "Endpoint instance owning the context and route group types below.";
+    pp fmt "module Endpoint : module type of Typed_endpoint.Make (B)@,@,")
   else
     pp
       fmt
@@ -824,10 +895,14 @@ let pp_server ~signature root operations fmt () =
 ;;
 
 let emit root ordered operations =
-  let file path print value : Generated_file.t =
+  let file ?doc path print value : Generated_file.t =
     let contents =
       Stdlib.Format.asprintf
-        "@[<v>(* Generated file. Do not edit. *)@,open! Base@,@,%a@]@."
+        "@[<v>(* Generated file. Do not edit. *)@,%topen! Base@,@,%a@]@."
+        (fun fmt ->
+           Option.iter doc ~f:(fun doc ->
+             pp_doc fmt doc;
+             pp fmt "@,"))
         print
         value
       |> String.split ~on:'\n'
@@ -837,12 +912,29 @@ let emit root ordered operations =
     { path; contents }
   in
   [ file "support.ml" pp_text Support_source.ml
-  ; file "support.mli" pp_text Support_source.mli
+  ; file
+      ~doc:"Shared wire codecs and parameter conversions used by the generated API."
+      "support.mli"
+      pp_text
+      Support_source.mli
   ; file "dto.ml" (pp_list ~sep:"@,@," pp_dto_ml) ordered
-  ; file "dto.mli" (pp_list ~sep:"@,@," pp_dto_mli) ordered
+  ; file
+      ~doc:
+        "Types and codecs for the contract schemas. Optional nullable properties preserve the difference between a missing field and JSON null."
+      "dto.mli"
+      (pp_list ~sep:"@,@," pp_dto_mli)
+      ordered
   ; file "operations.ml" (pp_list ~sep:"@,@," (pp_operation ~signature:false)) operations
-  ; file "operations.mli" (pp_list ~sep:"@,@," (pp_operation ~signature:true)) operations
+  ; file
+      ~doc:"Inputs and declared outcomes of the generated HTTP operations."
+      "operations.mli"
+      (pp_list ~sep:"@,@," (pp_operation ~signature:true))
+      operations
   ; file "server.ml" (pp_server ~signature:false root operations) ()
-  ; file "server.mli" (pp_server ~signature:true root operations) ()
+  ; file
+      ~doc:"Backend-parametric bindings from application handlers to typed HTTP routes."
+      "server.mli"
+      (pp_server ~signature:true root operations)
+      ()
   ]
 ;;

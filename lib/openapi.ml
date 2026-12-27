@@ -60,19 +60,20 @@ let render_request_body = function
          ; "description", yo_str metadata.description
          ; "content", yo_obj [ content_type, yo_obj [ "schema", binary_schema ] ]
          ])
-  | Json_body { schema; metadata; media_types; _ } ->
+  | Decoded_body { decoders; metadata; _ } ->
     Some
       (yo_obj
          [ "required", yo_bool true
          ; "description", yo_str metadata.description
          ; ( "content"
            , yo_obj
-               (List.map media_types ~f:(fun media_type ->
-                  media_type, yo_obj [ "schema", render_schema schema ])) )
+               (List.concat_map decoders ~f:(fun { media_types; schema; _ } ->
+                  List.map media_types ~f:(fun media_type ->
+                    media_type, yo_obj [ "schema", render_schema schema ]))) )
          ])
 ;;
 
-let render_json_schemas schemas =
+let render_schemas schemas =
   match schemas with
   | [] -> yo_bool true
   | [ schema ] -> render_schema schema
@@ -117,8 +118,8 @@ let render_response_payload (payload : Contract.response_payload) =
     List.map payload.content ~f:(function
       | Text content_type -> content_type, yo_obj [ "schema", text_schema ]
       | Binary content_type -> content_type, yo_obj [ "schema", binary_schema ]
-      | Json (content_type, schemas) ->
-        content_type, yo_obj [ "schema", render_json_schemas schemas ])
+      | Structured { content_type; schemas; _ } ->
+        content_type, yo_obj [ "schema", render_schemas schemas ])
   in
   let headers =
     payload.headers

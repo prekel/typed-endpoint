@@ -46,6 +46,11 @@ let t_jsonschema =
 напрямую. Общие аннотации codec являются приоритетными: например,
 поле `name : string option [@key "displayName"] [@default None]` одновременно
 задаёт wire key, отсутствие поля по умолчанию и соответствующую PPX-схему.
+
+Для `Yojson.Safe.t` PPX выводит `Json_schema.any` (схему `true`). Поле
+`payload : Yojson.Safe.t` принимает любой JSON, включая `null`, и остаётся
+обязательным, пока у него нет `[@default ...]`.
+
 Аннотации `jsonschema.key`, `jsonschema.name`, `jsonschema.default` и
 `jsonschema.option` удалены: используйте общие `key`, `name` и `default`.
 Поддерживаются также префиксы `yojson.*` и `deriving.yojson.*`.

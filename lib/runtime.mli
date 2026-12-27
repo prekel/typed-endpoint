@@ -13,8 +13,8 @@ type undeclared_response_case =
   ; declared : int list
   }
 
-(** [ensure_declared_case] compares opaque case identities rather than numeric
-    statuses, so a different token for the same status is still rejected. *)
+(** Checks membership of [case_id] in [declared_case_ids]. [status] and
+    [declared] are reported as diagnostics when the token is absent. *)
 val ensure_declared_case
   :  meth:string
   -> path:string

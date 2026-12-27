@@ -1,6 +1,9 @@
+(** Internal export of DTO schemas for json-schema-to-typescript. *)
+
 open! Base
 
-(** Converts schema positions only, bundles local resources, and rewrites tuple
-    keywords for json-schema-to-typescript. References must resolve within the
-    supplied document; unsupported resource scopes return a diagnostic. *)
+(** Converts a root schema for json-schema-to-typescript. Bundles local
+    resources into [definitions] and lowers tuple keywords at recognized
+    schema positions. Returns a diagnostic for unresolved references or
+    resource scopes that the conversion cannot preserve. *)
 val schema : Yojson.Safe.t -> (Yojson.Safe.t, string) Result.t

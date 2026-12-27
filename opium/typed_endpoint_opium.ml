@@ -133,7 +133,13 @@ let query (req : req) (name : string) : string list =
       None)
 ;;
 
-let header (req : req) name = Cohttp.Header.get (Opium.Std.Request.headers req) name
+let header (req : req) name =
+  let headers = Opium.Std.Request.headers req in
+  if String.Caseless.equal name "accept" then
+    Cohttp.Header.get_multi_concat headers name
+  else
+    Cohttp.Header.get headers name
+;;
 
 let body_to_string ~max_bytes (req : req) =
   let stream = Opium.Std.Request.body req |> Opium.Std.Body.to_stream in

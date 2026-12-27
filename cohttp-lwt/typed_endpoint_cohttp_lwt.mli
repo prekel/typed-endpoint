@@ -33,7 +33,9 @@ module Request : sig
   (** Returns the original Cohttp request for this dispatch. *)
   val http : req -> Cohttp.Request.t
 
-  (** Looks up a header using HTTP case-insensitive name comparison. *)
+  (** Looks up a header by its case-insensitive name. All [Accept] field lines
+      are joined with commas in wire order. An absent [Accept] returns [None]
+      and a single empty line returns [Some ""]. *)
   val header : req -> string -> string option
 end
 
