@@ -22,13 +22,13 @@ let%expect_test "result schemas retain success and error payload types" =
   assert (S.equal Result_payload.t_jsonschema Result_payload.qualified_jsonschema);
   print (export Result_payload.t_jsonschema);
   [%expect
-    {| {"anyOf":[{"type":"array","items":[{"const":"Error"},{"type":"string"}],"additionalItems":false,"minItems":2,"maxItems":2},{"type":"array","items":[{"const":"Ok"},{"type":"integer"}],"additionalItems":false,"minItems":2,"maxItems":2}]} |}]
+    {| {"title":"TypescriptExportTestResultPayload","anyOf":[{"type":"array","items":[{"const":"Error"},{"type":"string"}],"additionalItems":false,"minItems":2,"maxItems":2},{"type":"array","items":[{"const":"Ok"},{"type":"integer"}],"additionalItems":false,"minItems":2,"maxItems":2}]} |}]
 ;;
 
 let%expect_test "TypeScript tuples use items without changing the ordinary schema" =
   print (export Tuple.t_jsonschema);
   [%expect
-    {| {"type":"array","items":[{"type":"integer"},{"type":"string"}],"additionalItems":false,"minItems":2,"maxItems":2} |}];
+    {| {"title":"TypescriptExportTestTuple","type":"array","items":[{"type":"integer"},{"type":"string"}],"additionalItems":false,"minItems":2,"maxItems":2} |}];
   print (S.to_yojson Tuple.t_jsonschema);
   [%expect
     {| {"type":"array","prefixItems":[{"type":"integer"},{"type":"string"}],"unevaluatedItems":false,"minItems":2,"maxItems":2} |}]

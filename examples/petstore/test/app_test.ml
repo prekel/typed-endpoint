@@ -391,7 +391,13 @@ let test_openapi () =
     |> member "application/json"
     |> member "schema"
   in
-  assert (String.equal (status_schema |> member "type" |> to_string) "array");
+  let schemas = document |> member "components" |> member "schemas" in
+  assert (
+    Yojson.Safe.equal
+      status_schema
+      (`Assoc [ "$ref", `String "#/components/schemas/DtoPetList" ]));
+  assert (
+    String.equal (schemas |> member "DtoPetList" |> member "type" |> to_string) "array");
   let inventory_values =
     paths
     |> member "/store/inventory"
@@ -415,7 +421,6 @@ let test_openapi () =
     |> member "schema"
   in
   assert (String.equal (upload_content |> member "format" |> to_string) "binary");
-  let schemas = document |> member "components" |> member "schemas" in
   List.iter [ "Pet"; "Order"; "User"; "ApiResponse" ] ~f:(fun name ->
     assert (not (Yojson.Safe.equal (schemas |> member name) `Null)));
   let property schema name =

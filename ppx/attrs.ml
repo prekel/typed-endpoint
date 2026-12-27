@@ -492,7 +492,7 @@ let schema_names path ~named ~qualified declarations =
   let pascal name =
     String.split_on_char '_' name |> List.map String.capitalize_ascii |> String.concat ""
   in
-  let qualified = Option.value qualified ~default:false in
+  let qualified = Option.value qualified ~default:true in
   let modules = Code_path.submodule_path path in
   let modules =
     if qualified then
@@ -512,13 +512,7 @@ let schema_names path ~named ~qualified declarations =
   let declarations =
     List.map (fun td -> td, Attribute.get jsonschema_td_schema_name td) declarations
   in
-  let enabled =
-    Option.value
-      named
-      ~default:
-        (qualified || List.exists (fun (_, name) -> Option.is_some name) declarations)
-  in
-  if not enabled then
+  if not (Option.value named ~default:true) then
     []
   else
     List.fold_left

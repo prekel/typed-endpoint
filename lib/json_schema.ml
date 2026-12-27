@@ -267,7 +267,7 @@ let prepare_object fields =
 ;;
 
 (* Keep the body and its transitive bindings separate until the target
-   document is known. Only opted-in roots turn into references on embedding. *)
+   document is known. Named roots turn into references on embedding. *)
 let local_ref name = `Assoc [ "$ref", `String ("#/$defs/" ^ name) ]
 
 let exported_name schema =
@@ -1079,7 +1079,7 @@ module Deriver = struct
       ]
     in
     (* An anonymous recursive group has its own resource scope. Keep references
-       to opted-in children resolvable within that scope. *)
+       to named children resolvable within that scope. *)
     if List.exists definitions ~f:(fun (_, Pack s) -> not (Map.is_empty s.dependencies))
     then
       create (prepare_object fields |> unwrap)

@@ -10,9 +10,9 @@ Typed-endpoint связывает типизированную декларац�
 [Покрытие OpenAPI 3.1](openapi_coverage.md). Для постепенного переноса старого
 Opium-приложения есть отдельное [руководство по миграции](opium_migration.md).
 
-Чтобы сохранить имена OCaml-типов при экспорте, включите
-[именование в PPX](quickstart.md#имена-схем) или задайте
-[имя ручной схемы](quickstart.md#имена-ручных-схем).
+PPX [именует схемы](quickstart.md#имена-схем) по умолчанию.
+Для [ручных схем](quickstart.md#имена-ручных-схем) имя задаётся
+через `Json_schema.named`.
 Как ссылки из `$defs` переходят в [компоненты OpenAPI](production.md#компоненты-openapi)
 и как обновить импорты, показано на [примерах TypeScript](contract_conformance.md#typescript-типы-dto).
 

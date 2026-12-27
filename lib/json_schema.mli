@@ -38,8 +38,9 @@ val named : string -> 'a t -> 'a t
     JSON Schema keywords and is not emitted by {!to_yojson}. It does not add
     runtime validation.
 
-    A name supplied only here applies to the root by default. A DTO derived
-    with [jsonschema { named = true }] also references fields named this way.
+    A name supplied only here applies to the root. By default, derived DTOs
+    also reference fields named this way. [jsonschema { named = false }]
+    disables automatic naming and this lookup for the declaration group.
     Names assigned via {!named} or the PPX survive embedding in collections
     and anonymous DTOs. New containers such as {!list} and {!nullable} have
     their own anonymous root and retain the named dependencies.
@@ -55,7 +56,10 @@ val with_openapi
   -> 'a t
   -> 'a t
 
-(** Optional OpenAPI component identity. *)
+(** Optional OpenAPI component identity. By default the PPX prefixes generated
+    names with the compilation unit, so [item] in [catalog.ml] becomes
+    [CatalogItem]. Use [jsonschema { qualified = false }] for [Item], or
+    [jsonschema { named = false }] for an anonymous declaration group. *)
 val schema_name : _ t -> string option
 
 (** OpenAPI description: an explicit override, otherwise the root JSON Schema

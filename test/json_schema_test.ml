@@ -290,7 +290,7 @@ let%expect_test "recursive record fields retain declaration order in definitions
   let schema =
     Json_schema.to_yojson Ppx_record_order.node_jsonschema
     |> Yojson.Safe.Util.member "$defs"
-    |> Yojson.Safe.Util.member "node"
+    |> Yojson.Safe.Util.member "JsonSchemaTestPpxRecordOrderNode"
   in
   print_property_names schema;
   [%expect {| ["zebra","next","alpha"] |}];
@@ -376,12 +376,12 @@ let%expect_test "recursive definitions preserve each member's annotations" =
     |> Yojson.Safe.Util.member "$defs"
   in
   definitions
-  |> Yojson.Safe.Util.member "count"
+  |> Yojson.Safe.Util.member "JsonSchemaTestPpxAnnotatedRecursiveGroupCount"
   |> Yojson.Safe.to_string
   |> Stdlib.print_endline;
   [%expect {| {"minimum":0,"format":"int64","type":"integer"} |}];
   definitions
-  |> Yojson.Safe.Util.member "node"
+  |> Yojson.Safe.Util.member "JsonSchemaTestPpxAnnotatedRecursiveGroupNode"
   |> Yojson.Safe.Util.member "title"
   |> Yojson.Safe.to_string
   |> Stdlib.print_endline;
@@ -558,20 +558,20 @@ let%expect_test "generic collections retain array structure" =
 ;;
 
 let%expect_test "concrete type arguments do not specialize generic schema constants" =
-  print_schema Ppx_generic_holder.t_jsonschema;
+  let schema = Json_schema.to_yojson Ppx_generic_holder.t_jsonschema in
+  Yojson.Safe.Util.(schema |> member "properties" |> member "item")
+  |> Yojson.Safe.to_string
+  |> Stdlib.print_endline;
+  [%expect {| {"$ref":"#/$defs/JsonSchemaTestPpxGeneric"} |}];
+  Yojson.Safe.Util.(schema |> member "$defs" |> member "JsonSchemaTestPpxGeneric")
+  |> Yojson.Safe.pretty_to_string
+  |> Stdlib.print_endline;
   [%expect
     {|
     {
       "type": "object",
-      "properties": {
-        "item": {
-          "type": "object",
-          "properties": { "value": true },
-          "required": [ "value" ],
-          "additionalProperties": false
-        }
-      },
-      "required": [ "item" ],
+      "properties": { "value": true },
+      "required": [ "value" ],
       "additionalProperties": false
     }
     |}]
@@ -579,7 +579,8 @@ let%expect_test "concrete type arguments do not specialize generic schema consta
 
 let%expect_test "anonymous schema parameters work across modules in record fields" =
   let schema = Json_schema.to_yojson Ppx_phantom_holder.t_jsonschema in
-  Yojson.Safe.Util.(schema |> member "properties" |> member "item" |> member "properties")
+  Yojson.Safe.Util.(
+    schema |> member "$defs" |> member "JsonSchemaTestPpxPhantom" |> member "properties")
   |> Yojson.Safe.pretty_to_string
   |> Stdlib.print_endline;
   [%expect {| { "value": { "type": "integer" } } |}]
@@ -842,28 +843,26 @@ let%expect_test "jsonschema.attrs accepts title and description" =
 ;;
 
 let%expect_test "an option alias remains required unless marked optional" =
-  Ppx_option_alias.required_alias_jsonschema |> print_schema;
+  let check schema required =
+    let member = Yojson.Safe.Util.member in
+    let json = Json_schema.to_yojson schema in
+    assert (Yojson.Safe.equal (member "required" json) (`List required));
+    assert (Yojson.Safe.equal (member "additionalProperties" json) (`Bool false));
+    assert (
+      Yojson.Safe.equal
+        (json |> member "$defs" |> member "JsonSchemaTestPpxOptionAliasMaybeString")
+        (`Assoc [ "type", `List [ `String "string"; `String "null" ] ]));
+    json
+    |> member "properties"
+    |> member "value"
+    |> Yojson.Safe.to_string
+    |> Stdlib.print_endline
+  in
+  check Ppx_option_alias.required_alias_jsonschema [ `String "value" ];
+  [%expect {| {"$ref":"#/$defs/JsonSchemaTestPpxOptionAliasMaybeString"} |}];
+  check Ppx_option_alias.optional_alias_jsonschema [];
   [%expect
-    {|
-    {
-      "type": "object",
-      "properties": { "value": { "type": [ "string", "null" ] } },
-      "required": [ "value" ],
-      "additionalProperties": false
-    }
-    |}];
-  Ppx_option_alias.optional_alias_jsonschema |> print_schema;
-  [%expect
-    {|
-    {
-      "type": "object",
-      "properties": {
-        "value": { "default": null, "type": [ "string", "null" ] }
-      },
-      "required": [],
-      "additionalProperties": false
-    }
-    |}]
+    {| {"default":null,"$ref":"#/$defs/JsonSchemaTestPpxOptionAliasMaybeString"} |}]
 ;;
 
 let%test "an option alias accepts null but not a missing required field" =

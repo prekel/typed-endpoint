@@ -338,7 +338,7 @@ end
 
 let%expect_test "named encoded types use their serializer for defaults" =
   print (property Alias_default.t_jsonschema "value");
-  [%expect {| {"default":"42","type":"string"} |}];
+  [%expect {| {"default":"42","$ref":"#/$defs/YojsonAnnotationsEncodedAlias"} |}];
   check_wire
     Alias_default.t_jsonschema
     Alias_default.to_yojson

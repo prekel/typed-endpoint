@@ -149,14 +149,9 @@ let%expect_test "OpenAPI preserves DTO field declaration order" =
   let schema =
     compiled [ json_route "holder" (module Holder) Holder.{ count = 1; pets = [] } ]
     |> Compiled.openapi
-    |> member "paths"
-    |> member "/holder"
-    |> member "get"
-    |> member "responses"
-    |> member "200"
-    |> member "content"
-    |> member "application/json"
-    |> member "schema"
+    |> member "components"
+    |> member "schemas"
+    |> member "OpenapiReadabilityTestHolder"
   in
   schema
   |> member "properties"
@@ -192,9 +187,18 @@ let%expect_test
     |> member "application/json"
     |> member "schema"
   in
-  schema "/holder" |> member "properties" |> member "count" |> print;
+  schema "/holder" |> print;
+  [%expect {| {"$ref":"#/components/schemas/OpenapiReadabilityTestHolder"} |}];
+  let properties =
+    doc
+    |> member "components"
+    |> member "schemas"
+    |> member "OpenapiReadabilityTestHolder"
+    |> member "properties"
+  in
+  properties |> member "count" |> print;
   [%expect {| {"type":"integer"} |}];
-  schema "/holder" |> member "properties" |> member "pets" |> print;
+  properties |> member "pets" |> print;
   [%expect {| {"type":"array","items":{"$ref":"#/components/schemas/Pet"}} |}];
   schema "/count" |> print;
   [%expect {| {"$ref":"#/components/schemas/Count"} |}];
@@ -221,20 +225,23 @@ let%expect_test "generic schema constants preserve OpenAPI and codec behavior" =
     | Error error -> Request_body.reject error
   in
   let api = compiled [ route ] in
-  let operation =
-    Compiled.openapi api |> member "paths" |> member "/generic" |> member "post"
+  let doc = Compiled.openapi api in
+  let operation = doc |> member "paths" |> member "/generic" |> member "post" in
+  let schema content =
+    content |> member "content" |> member "application/json" |> member "schema"
   in
-  let field_schema content =
-    content
-    |> member "content"
-    |> member "application/json"
-    |> member "schema"
-    |> member "properties"
-    |> member "value"
-  in
-  operation |> member "requestBody" |> field_schema |> print;
-  [%expect {| true |}];
-  operation |> member "responses" |> member "200" |> field_schema |> print;
+  operation |> member "requestBody" |> schema |> print;
+  [%expect {| {"$ref":"#/components/schemas/OpenapiReadabilityTestGenericPayload"} |}];
+  operation |> member "responses" |> member "200" |> schema |> print;
+  [%expect {| {"$ref":"#/components/schemas/OpenapiReadabilityTestGenericPayload"} |}];
+  let schemas = doc |> member "components" |> member "schemas" in
+  schemas |> member "OpenapiReadabilityTestGenericPayload" |> print;
+  [%expect {| {"$ref":"#/components/schemas/OpenapiReadabilityTestGenericPayloadBox"} |}];
+  schemas
+  |> member "OpenapiReadabilityTestGenericPayloadBox"
+  |> member "properties"
+  |> member "value"
+  |> print;
   [%expect {| true |}];
   let call body =
     B.Client.call

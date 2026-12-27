@@ -74,23 +74,26 @@ let%expect_test "3.2.1 export keeps JSON Schema semantics" =
   in
   Stdlib.print_endline Yojson.Safe.Util.(doc |> member "openapi" |> to_string);
   [%expect {| 3.2.1 |}];
-  let schema =
-    Yojson.Safe.Util.(
-      doc
-      |> member "components"
-      |> member "schemas"
-      |> member "Get_probe_response_200"
-      |> member "properties")
+  let schemas = Yojson.Safe.Util.(doc |> member "components" |> member "schemas") in
+  let property name =
+    let root = "Get_probe_response_200" in
+    let target = root ^ "_" ^ name in
+    let value =
+      Yojson.Safe.Util.(schemas |> member root |> member "properties" |> member name)
+    in
+    assert (
+      Yojson.Safe.equal
+        value
+        (`Assoc [ "$ref", `String ("#/components/schemas/" ^ target) ]));
+    Yojson.Safe.Util.member target schemas
   in
-  assert (Yojson.Safe.equal (Yojson.Safe.Util.member "anything" schema) (`Assoc []));
+  assert (Yojson.Safe.equal (property "anything") (`Assoc []));
   assert (
     Yojson.Safe.equal
-      Yojson.Safe.Util.(schema |> member "score" |> member "exclusiveMinimum")
+      Yojson.Safe.Util.(property "score" |> member "exclusiveMinimum")
       (`Int 1));
   assert (
-    Yojson.Safe.equal
-      Yojson.Safe.Util.(schema |> member "kind" |> member "const")
-      (`String "ok"));
+    Yojson.Safe.equal Yojson.Safe.Util.(property "kind" |> member "const") (`String "ok"));
   Stdlib.print_endline "constraints preserved";
   [%expect {| constraints preserved |}]
 ;;

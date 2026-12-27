@@ -1,5 +1,24 @@
 # История изменений
 
+## 0.6.2 — 2026-12-27
+
+- **Изменение поведения по умолчанию.** `[@@deriving jsonschema]` теперь
+  включает `named = true` и `qualified = true`. В `catalog.ml` типы `item`
+  и `status` получают имена `CatalogItem` и `CatalogStatus`. Именованные
+  зависимости появляются в `$defs` и в компонентах OpenAPI. Формат JSON
+  при передаче данных сохраняется.
+
+### Переход с 0.6.1
+
+- Для прежних анонимных схем укажите `jsonschema { named = false }` на
+  всех ранее анонимных объявлениях, включая зависимости.
+- Для прежних коротких имён замените `jsonschema { named = true }` на
+  `jsonschema { qualified = false }`. Явное `[@@jsonschema.schema_name "..."]`
+  сохраняет приоритет над префиксом файла.
+- При переходе на новые имена обновите снимки OpenAPI и импорты TypeScript.
+  Подробнее о [правилах именования](doc/quickstart.md#имена-схем)
+  и [миграции импортов](doc/contract_conformance.md#typescript-типы-dto).
+
 ## 0.6.1 — 2026-12-27
 
 - `jsonschema { named = true }` сохраняет имена OCaml-типов в

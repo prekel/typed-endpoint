@@ -67,11 +67,11 @@ let () =
         {|
 open! Base
 module A = struct
-  type 'a node = { value : 'a; next : 'a node option } [@@deriving jsonschema { no_yojson = true }]
+  type 'a node = { value : 'a; next : 'a node option } [@@deriving jsonschema { no_yojson = true; named = false }]
   type _ phantom = { count : int } [@@deriving jsonschema { no_yojson = true }]
 end
 module B = struct
-  type 'a node = { value : 'a; next : 'a node option } [@@deriving jsonschema { no_yojson = true }]
+  type 'a node = { value : 'a; next : 'a node option } [@@deriving jsonschema { no_yojson = true; named = false }]
   type _ phantom = { count : int } [@@deriving jsonschema { no_yojson = true }]
 end
 |}
@@ -98,7 +98,7 @@ end
           (prefix
          ^ {|
 module Outer = struct
-  type t = { next : t option } [@@deriving yojson, jsonschema { named = true }]
+  type t = { next : t option } [@@deriving yojson, jsonschema]
 end
 |}
           );
@@ -107,7 +107,7 @@ end
       in
       let named = named_schema "" in
       assert (String.equal named (named_schema "\n\n"));
-      assert (String.is_substring named ~substring:"Outer");
+      assert (String.is_substring named ~substring:"StableOuter");
       assert (not (String.is_substring named ~substring:"urn:typed-endpoint:schema:"));
       let bad_source = first ^ "/bad.ml" in
       let bad_output = first ^ "/bad_output.ml" in
@@ -170,14 +170,14 @@ end
               "jsonschema requires yojson, to_yojson or of_yojson in the same type declaration group; add a codec deriver or use jsonschema { no_yojson = true }");
         accept
           ~kind
-          {|type t = int [@@jsonschema.schema_name "PublicId"] [@@deriving yojson, jsonschema { named = true }]|};
+          {|type t = int [@@jsonschema.schema_name "PublicId"] [@@deriving yojson, jsonschema]|};
         reject
           ~kind
-          {|type t = int [@@jsonschema.schema_name "bad/name"] [@@deriving yojson, jsonschema { named = true }]|}
+          {|type t = int [@@jsonschema.schema_name "bad/name"] [@@deriving yojson, jsonschema]|}
           "invalid schema name";
         reject
           ~kind
-          {|type a = int [@@jsonschema.schema_name "B"] and b = string [@@deriving yojson, jsonschema { named = true }]|}
+          {|type a = int [@@jsonschema.schema_name "B"] and b = string [@@jsonschema.schema_name "B"] [@@deriving yojson, jsonschema]|}
           "duplicate schema name";
         reject ~kind {|type t = int [@@deriving jsonschema { no_yojson = 1 }]|} "Error";
         reject

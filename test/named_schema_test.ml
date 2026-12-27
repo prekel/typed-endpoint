@@ -7,15 +7,15 @@ type status =
   | Pending
   | Running
   | Done
-[@@deriving yojson, jsonschema { named = true }]
+[@@deriving yojson, jsonschema { qualified = false }]
 
 type item =
   { id : int
   ; status : status
   }
-[@@deriving yojson, jsonschema { named = true }]
+[@@deriving yojson, jsonschema { qualified = false }]
 
-type state = status [@@deriving yojson, jsonschema { named = true }]
+type state = status [@@deriving yojson, jsonschema { qualified = false }]
 
 module Store = struct
   module Stock = struct
@@ -23,28 +23,28 @@ module Store = struct
       { item : item
       ; source : Schema_dependency.Inventory.t
       }
-    [@@deriving yojson, jsonschema { named = true }]
+    [@@deriving yojson, jsonschema { qualified = false }]
   end
 end
 
 module Other = struct
   module Stock = struct
-    type t = int [@@deriving yojson, jsonschema { named = true }]
+    type t = int [@@deriving yojson, jsonschema { qualified = false }]
   end
 end
 
-type 'a box = { data : 'a } [@@deriving yojson, jsonschema { named = true }]
+type 'a box = { data : 'a } [@@deriving yojson, jsonschema { qualified = false }]
 
 type tree_node =
   { children : tree_node list
   ; state : state
   }
-[@@deriving yojson, jsonschema { named = true }]
+[@@deriving yojson, jsonschema { qualified = false }]
 
 type left = { right : right option }
 
 and right = { left : left option }
-[@@jsonschema.schema_name "Peer"] [@@deriving yojson, jsonschema { named = true }]
+[@@jsonschema.schema_name "Peer"] [@@deriving yojson, jsonschema { qualified = false }]
 
 let member = Yojson.Safe.Util.member
 let print value = Stdlib.print_endline (Yojson.Safe.to_string value)
@@ -52,7 +52,7 @@ let property name schema = schema |> member "properties" |> member name
 let definition name schema = schema |> member "$defs" |> member name
 let name schema = S.schema_name schema |> Option.value_exn
 
-let%expect_test "named records refer to variant definitions" =
+let%expect_test "short names preserve variant references" =
   assert (String.equal (name item_jsonschema) "Item");
   assert (String.equal (name status_jsonschema) "Status");
   let schema = S.to_yojson item_jsonschema in
@@ -102,7 +102,7 @@ let%expect_test "recursive groups use public names including overrides" =
 type operation =
   | Change of { values : (item list, state array) Result.t option }
   | Snapshot of Store.Stock.t
-[@@deriving jsonschema { named = true; no_yojson = true }]
+[@@deriving jsonschema { no_yojson = true }]
 
 let%test_unit "nested containers and variant payloads share one definitions map" =
   let schema = S.to_yojson operation_jsonschema in
@@ -120,10 +120,10 @@ let%test_unit "nested containers and variant payloads share one definitions map"
   assert (Yojson.Safe.equal (target 1) (`String "#/$defs/Item"))
 ;;
 
-type plain = string [@@deriving yojson, jsonschema]
+type plain = string [@@deriving yojson, jsonschema { named = false }]
 type disabled = { value : plain } [@@deriving yojson, jsonschema { named = false }]
 
-let%expect_test "default and disabled modes retain inline schemas" =
+let%expect_test "disabling names on both types retains inline schemas" =
   assert (Option.is_none (S.schema_name plain_jsonschema));
   assert (Option.is_none (S.schema_name disabled_jsonschema));
   print (property "value" (S.to_yojson disabled_jsonschema));
@@ -193,7 +193,7 @@ let%expect_test "OpenAPI registers transitive components and resolves cycles" =
 
 module Conflict = struct
   type t = int [@@jsonschema.schema_name "Status"] [@@deriving yojson, jsonschema]
-  type container = { value : t } [@@deriving yojson, jsonschema { named = true }]
+  type container = { value : t } [@@deriving yojson, jsonschema]
 end
 
 let%test_unit
@@ -225,7 +225,7 @@ type manual =
   { key : External.t
   ; state : status [@default Running] [@jsonschema.description "Current state"]
   }
-[@@deriving yojson, jsonschema { named = true }]
+[@@deriving yojson, jsonschema]
 
 type mixed =
   { key : External.t
@@ -233,7 +233,7 @@ type mixed =
   }
 [@@deriving yojson, jsonschema { named = false }]
 
-let%expect_test "only opted-in parents import manual names and annotations remain local" =
+let%expect_test "default parents import manual names and annotations remain local" =
   let schema = S.to_yojson manual_jsonschema in
   print (property "key" schema);
   [%expect {| {"$ref":"#/$defs/Identifier"} |}];
@@ -292,22 +292,27 @@ let%test_unit "local definitions share the root namespace with named DTOs" =
   | _ -> assert false
 ;;
 
-type config = { retries : int }
-[@@deriving yojson, jsonschema { named = true; qualified = true }]
+type config = { retries : int } [@@deriving yojson, jsonschema]
+type settings = int [@@deriving yojson, jsonschema { qualified = false }]
+type t = string [@@deriving yojson, jsonschema { qualified = false }]
 
-type settings = int [@@deriving yojson, jsonschema { named = true }]
+let%test_unit "top-level t uses the file name exactly once in both modes" =
+  assert (String.equal (name Typed_schema_signature.int_schema) "TypedSchemaSignature");
+  assert (String.equal (name t_jsonschema) "NamedSchemaTest")
+;;
 
 module Qualified = struct
-  type t = { next : t option } [@@deriving yojson, jsonschema { qualified = true }]
+  type t = { next : t option } [@@deriving yojson, jsonschema]
+  type id = int [@@deriving yojson, jsonschema { named = true }]
 
   type public = string
   [@@jsonschema.schema_name "ExternalId"]
-  [@@deriving yojson, jsonschema { qualified = true }]
+  [@@deriving yojson, jsonschema { named = true; qualified = true }]
 
   type hidden = string [@@deriving yojson, jsonschema { named = false; qualified = true }]
 end
 
-let%expect_test "qualified names distinguish top-level config types from two files" =
+let%expect_test "default names distinguish top-level config types from two files" =
   let doc =
     E.compile_exn
       [ group
@@ -331,6 +336,7 @@ let%expect_test "qualified names distinguish top-level config types from two fil
 let%test_unit "qualification respects recursion, overrides and opt-out" =
   let schema = Qualified.t_jsonschema in
   assert (String.equal (name schema) "NamedSchemaTestQualified");
+  assert (String.equal (name Qualified.id_jsonschema) "NamedSchemaTestQualifiedId");
   assert (
     Yojson.Safe.equal
       (S.to_yojson schema |> member "$ref")
@@ -370,7 +376,7 @@ module String_status = struct
 end
 
 module Shadowed = struct
-  type t = string [@@deriving yojson, jsonschema { named = true }]
+  type t = string [@@deriving yojson, jsonschema]
 
   let t_jsonschema = S.string ~min_length:1 () |> S.named "Label"
 end
@@ -379,7 +385,7 @@ type job =
   { state : String_status.t
   ; label : Shadowed.t
   }
-[@@deriving to_yojson, jsonschema { named = true }]
+[@@deriving to_yojson, jsonschema]
 
 let%expect_test "handwritten enums and replacement schemas keep their JSON codecs" =
   assert (String.equal (name String_status.t_jsonschema) "StatusT");
@@ -394,7 +400,7 @@ let%expect_test "handwritten enums and replacement schemas keep their JSON codec
   [%expect {| {"$ref":"#/$defs/Label"} |}];
   print (definition "Label" schema);
   [%expect {| {"type":"string","minLength":1} |}];
-  assert (Yojson.Safe.equal (definition "Shadowed" schema) `Null)
+  assert (Yojson.Safe.equal (definition "NamedSchemaTestShadowed" schema) `Null)
 ;;
 
 let%expect_test "one hand-written schema supports two independent component names" =
@@ -412,7 +418,7 @@ let%expect_test "one hand-written schema supports two independent component name
   [%expect {| {"$ref":"#/components/schemas/StatusT"} |}];
   print (response doc "/task");
   [%expect {| {"$ref":"#/components/schemas/TaskStatus"} |}];
-  print (member "Job" schemas |> property "state");
+  print (member "NamedSchemaTestJob" schemas |> property "state");
   [%expect {| {"$ref":"#/components/schemas/StatusT"} |}];
   assert (Yojson.Safe.equal (member "StatusT" schemas) (S.to_yojson original));
   assert (Yojson.Safe.equal (member "TaskStatus" schemas) (S.to_yojson original));

@@ -73,9 +73,17 @@ let%expect_test "generated schemas need no additional payload declarations" =
 
 let%test_unit "generated codecs and schemas share the request and response wire shape" =
   let operation = operation "/plain" in
+  let schemas = Compiled.openapi compiled |> member "components" |> member "schemas" in
+  let reference name = `Assoc [ "$ref", `String ("#/components/schemas/" ^ name) ] in
+  let check_alias payload name =
+    assert (Yojson.Safe.equal (schema payload) (reference name));
+    assert (
+      Yojson.Safe.equal (member name schemas) (reference "SchemaPayloadTestGenerated"))
+  in
+  check_alias (request operation) "SchemaPayloadTestGeneratedRequest";
+  check_alias (response operation) "SchemaPayloadTestGeneratedResponse";
   let expected = Json_schema.to_yojson Generated.t_jsonschema in
-  assert (Yojson.Safe.equal expected (schema (request operation)));
-  assert (Yojson.Safe.equal expected (schema (response operation)));
+  assert (Yojson.Safe.equal expected (member "SchemaPayloadTestGenerated" schemas));
   let send body =
     B.Client.call
       (Compiled.app compiled)
@@ -101,7 +109,11 @@ let%test_unit "OpenAPI documentation preserves the schema and composes immutably
     |> Json_schema.with_openapi ~description:"HTTP description"
     |> Json_schema.with_extension ~name:"x-domain" ~value:(`String "message")
   in
-  assert (Option.is_none (Json_schema.schema_name original));
+  assert (
+    Option.equal
+      String.equal
+      (Json_schema.schema_name original)
+      (Some "SchemaPayloadTestDescribed"));
   assert (List.is_empty (Json_schema.tags original));
   assert (String.equal (Json_schema.description original) "Generated description");
   assert (Option.equal String.equal (Json_schema.schema_name decorated) (Some "Message"));

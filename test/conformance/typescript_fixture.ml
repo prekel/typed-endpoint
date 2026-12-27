@@ -6,19 +6,19 @@ type status =
   | Pending
   | Running
   | Done
-[@@deriving yojson, jsonschema { named = true }]
+[@@deriving yojson, jsonschema { qualified = false }]
 
 type item =
   { id : int
   ; status : status
   }
-[@@deriving yojson, jsonschema { named = true }]
+[@@deriving yojson, jsonschema { qualified = false }]
 
-type state = status [@@deriving yojson, jsonschema { named = true }]
+type state = status [@@deriving yojson, jsonschema { qualified = false }]
 
 module Warehouse = struct
   module Part = struct
-    type t = string [@@deriving yojson, jsonschema { named = true }]
+    type t = string [@@deriving yojson, jsonschema { qualified = false }]
   end
 end
 
@@ -28,28 +28,30 @@ type shipment =
   ; parts : Warehouse.Part.t list
   ; previous : status [@jsonschema.description "Previous state"] [@default Pending]
   }
-[@@deriving yojson, jsonschema { named = true }]
+[@@deriving yojson, jsonschema { qualified = false }]
 
 type branch = { leaves : leaf list }
-and leaf = { parent : branch option } [@@deriving yojson, jsonschema { named = true }]
 
-type chain = { next : chain option } [@@deriving yojson, jsonschema { named = true }]
-type 'a box = { payload : 'a } [@@deriving yojson, jsonschema { named = true }]
-type parcel = int box [@@deriving yojson, jsonschema { named = true }]
+and leaf = { parent : branch option }
+[@@deriving yojson, jsonschema { qualified = false }]
+
+type chain = { next : chain option } [@@deriving yojson, jsonschema { qualified = false }]
+type 'a box = { payload : 'a } [@@deriving yojson, jsonschema { qualified = false }]
+type parcel = int box [@@deriving yojson, jsonschema { qualified = false }]
 
 module Code = struct
-  type t = string [@@deriving yojson, jsonschema { named = true }]
+  type t = string [@@deriving yojson, jsonschema]
 
   let t_jsonschema = S.string ~min_length:1 () |> S.named "PublicCode"
 end
 
-type config = { code : Code.t } [@@deriving yojson, jsonschema { qualified = true }]
+type config = { code : Code.t } [@@deriving yojson, jsonschema]
 
 module Enum = struct
   type t =
     | A
     | B
-  [@@deriving yojson, jsonschema]
+  [@@jsonschema.schema_name "Nullary"] [@@deriving yojson, jsonschema]
 end
 
 module Payload = struct
@@ -61,7 +63,7 @@ module Payload = struct
         { name : string
         ; count : int
         }
-  [@@deriving yojson, jsonschema]
+  [@@deriving yojson, jsonschema { qualified = false }]
 end
 
 module Poly = struct
@@ -69,17 +71,17 @@ module Poly = struct
     [ `A
     | `Value of int
     ]
-  [@@deriving yojson, jsonschema]
+  [@@deriving yojson, jsonschema { qualified = false }]
 
   type t =
     [ base
     | `Pair of string * bool
     ]
-  [@@deriving yojson, jsonschema]
+  [@@deriving yojson, jsonschema { qualified = false }]
 end
 
 module Tuple = struct
-  type t = int * string [@@deriving yojson, jsonschema]
+  type t = int * string [@@deriving yojson, jsonschema { qualified = false }]
 end
 
 module Result_payload = struct
@@ -88,7 +90,8 @@ module Result_payload = struct
     | Error of 'b
   [@@deriving yojson]
 
-  type t = (int, string) result [@@deriving yojson, jsonschema]
+  type t = (int, string) result
+  [@@jsonschema.schema_name "Result"] [@@deriving yojson, jsonschema]
 end
 
 module Fields = struct
@@ -100,7 +103,7 @@ module Fields = struct
     ; wide : int64 [@encoding `string]
     ; values : bool array
     }
-  [@@deriving yojson, jsonschema]
+  [@@deriving yojson, jsonschema { qualified = false }]
 end
 
 module Primitives = struct
@@ -112,7 +115,7 @@ module Primitives = struct
     ; data : bytes
     ; empty : unit
     }
-  [@@deriving yojson, jsonschema]
+  [@@deriving yojson, jsonschema { qualified = false }]
 end
 
 module Recursive = struct
@@ -120,7 +123,7 @@ module Recursive = struct
     { value : int
     ; next : t option
     }
-  [@@deriving yojson, jsonschema]
+  [@@deriving yojson, jsonschema { qualified = false }]
 end
 
 module String_recursive = struct
@@ -128,7 +131,7 @@ module String_recursive = struct
     { value : string
     ; next : t option
     }
-  [@@deriving yojson, jsonschema]
+  [@@deriving yojson, jsonschema { qualified = false }]
 end
 
 module Nested = struct
@@ -136,23 +139,24 @@ module Nested = struct
     { left : Recursive.t
     ; right : String_recursive.t
     }
-  [@@deriving yojson, jsonschema]
+  [@@deriving yojson, jsonschema { qualified = false }]
 end
 
 module Mutual = struct
   type a = { next : b option }
-  and b = { previous : a option } [@@deriving yojson, jsonschema]
+  and b = { previous : a option } [@@deriving yojson, jsonschema { qualified = false }]
 
-  type t = a [@@deriving yojson, jsonschema]
+  type t = a [@@deriving yojson, jsonschema { qualified = false }]
 end
 
 module Generic = struct
-  type 'a box = { value : 'a } [@@deriving yojson, jsonschema]
-  type t = int box [@@deriving yojson, jsonschema]
+  type 'a box = { value : 'a } [@@deriving yojson, jsonschema { qualified = false }]
+  type t = int box [@@deriving yojson, jsonschema { qualified = false }]
 end
 
 module Open_record = struct
-  type t = { value : int } [@@deriving yojson { strict = false }, jsonschema]
+  type t = { value : int }
+  [@@deriving yojson { strict = false }, jsonschema { qualified = false }]
 end
 
 let fixture name schema ~accept ~reject =
@@ -220,6 +224,13 @@ let () =
       config_of_yojson
       [ { code = "x" } ]
       ~reject:[ obj [ "code", str "" ] ]
+  ; wire
+      "CatalogItem"
+      Catalog.item_jsonschema
+      Catalog.item_to_yojson
+      Catalog.item_of_yojson
+      [ { id = 1; status = Pending } ]
+      ~reject:[ obj [ "id", int 1; "status", str "Pending" ] ]
   ; wire
       "Item"
       item_jsonschema

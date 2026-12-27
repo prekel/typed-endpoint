@@ -97,7 +97,9 @@ let validates document schema json =
 
 let%expect_test "named models are reused in collection and component properties" =
   let doc = document item_routes in
-  response_schema doc "items" |> member "items" |> print;
+  response_schema doc "items" |> print;
+  [%expect {| {"$ref":"#/components/schemas/OpenapiTestItems"} |}];
+  response_schema doc "items" |> resolve doc |> member "items" |> print;
   [%expect {| {"$ref":"#/components/schemas/Item"} |}];
   doc
   |> member "components"
@@ -123,6 +125,10 @@ module Alias = struct
   ;;
 end
 
+module Anonymous = struct
+  type t = { name : string } [@@deriving yojson, jsonschema { named = false }]
+end
+
 module Annotated = struct
   type t = { name : string [@jsonschema.description "A distinct annotation"] }
   [@@deriving to_yojson, jsonschema] [@@jsonschema.disallow_extra_fields]
@@ -130,10 +136,11 @@ module Annotated = struct
   let t_jsonschema = Json_schema.with_openapi ~description:"Annotated" t_jsonschema
 end
 
-let%expect_test "explicit names survive while unnamed copies choose a stable alias" =
+let%expect_test "a second alias does not redirect references to a named item" =
   let doc =
     document
       (json_route "alias" (module Alias) item
+       :: json_route "anonymous" (module Anonymous) Anonymous.{ name = "cat" }
        :: json_route "annotated" (module Annotated) Annotated.{ name = "cat" }
        :: item_routes)
   in
@@ -141,9 +148,12 @@ let%expect_test "explicit names survive while unnamed copies choose a stable ali
   [%expect {| {"$ref":"#/components/schemas/Item"} |}];
   response_schema doc "alias" |> print;
   [%expect {| {"$ref":"#/components/schemas/Alias"} |}];
-  response_schema doc "items" |> member "items" |> print;
+  response_schema doc "anonymous" |> print;
   [%expect {| {"$ref":"#/components/schemas/Alias"} |}];
+  response_schema doc "items" |> resolve doc |> member "items" |> print;
+  [%expect {| {"$ref":"#/components/schemas/Item"} |}];
   response_schema doc "annotated"
+  |> resolve doc
   |> member "properties"
   |> member "name"
   |> member "description"
@@ -223,7 +233,12 @@ let%test_unit "inline responses retain content and header differences" =
       Yojson.Safe.equal
         (operation doc path |> member "responses" |> member "200" |> member "$ref")
         `Null));
-  assert (Yojson.Safe.equal (doc |> member "components") `Null)
+  let components = member "components" doc in
+  assert (Yojson.Safe.equal (member "responses" components) `Null);
+  assert (
+    Yojson.Safe.equal
+      (member "schemas" components |> member "OpenapiTestTextJson")
+      (`Assoc [ "type", `String "string" ]))
 ;;
 
 (* Imported schema fixtures exercise reference scopes and literal annotations;

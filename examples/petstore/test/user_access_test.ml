@@ -225,6 +225,13 @@ let () =
     |> member "schema"
   in
   let schemas = document |> member "components" |> member "schemas" in
+  let component name value =
+    assert (
+      Yojson.Safe.equal
+        value
+        (`Assoc [ "$ref", `String ("#/components/schemas/" ^ name) ]));
+    member name schemas
+  in
   let schemes = document |> member "components" |> member "securitySchemes" in
   assert (Yojson.Safe.equal (member "petstore_auth" schemes) `Null);
   assert (
@@ -275,11 +282,12 @@ let () =
       (member "PetPage" schemas
        |> member "properties"
        |> member "pagination"
+       |> component "Pagination"
        |> member "additionalProperties")
       (`Bool false));
   assert (
     Yojson.Safe.equal
-      (schema "/pet/findByTags" "get" "200" |> member "items")
+      (schema "/pet/findByTags" "get" "200" |> component "DtoPetList" |> member "items")
       (`Assoc [ "$ref", `String "#/components/schemas/Pet" ]));
   let input =
     operation "/user/createWithArray" "post"
@@ -296,7 +304,7 @@ let () =
   let output = schema "/user/createWithArray" "post" "200" in
   assert (
     Yojson.Safe.equal
-      (member "items" output)
+      (component "DtoUserList" output |> member "items")
       (`Assoc [ "$ref", `String "#/components/schemas/User" ]));
   validates document output (body batch);
   validates document input (Yojson.Safe.from_string batch_input);

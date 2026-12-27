@@ -36,30 +36,32 @@ type schema_only = string [@@deriving jsonschema { no_yojson = true }]
 сохраняя проверки согласованности с присутствующим Yojson-декодером.
 Правило одинаково для `.ml` и `.mli`.
 
-Чтобы сохранить имена OCaml в JSON Schema, OpenAPI и TypeScript, включите
-`named` для нужных объявлений.
+С версии 0.6.2 `jsonschema` по умолчанию именует схемы и добавляет имя
+модуля файла (`named = true`, `qualified = true`). Например, в `catalog.ml`
+достаточно обычного объявления DTO.
 
 ```ocaml
 type status = Pending | Running | Done
-[@@deriving yojson, jsonschema { named = true }]
+[@@deriving yojson, jsonschema]
 
 type item = { id : int; status : status }
-[@@deriving yojson, jsonschema { named = true }]
+[@@deriving yojson, jsonschema]
 ```
 
-`Json_schema.schema_name item_jsonschema` возвращает `Some "Item"`.
+`Json_schema.schema_name item_jsonschema` возвращает `Some "CatalogItem"`.
 В `Json_schema.to_yojson item_jsonschema` поле `status` содержит
-`{"$ref":"#/$defs/Status"}`, определение `Status` находится в корневом
-`$defs`. Кодек Yojson по-прежнему передаёт `Pending` как `["Pending"]`.
+`{"$ref":"#/$defs/CatalogStatus"}`. Определение `CatalogStatus` находится
+в корневом `$defs`. Кодек Yojson по-прежнему передаёт `Pending` как `["Pending"]`.
 
-Имена формируются из пути вложенных модулей и имени типа в PascalCase.
-Например, `Store.Stock.t` даёт `StoreStock`, а `Store.order_id` — `StoreOrderId`.
-Для переименования задайте `[@@jsonschema.schema_name "OrderState"]` на типе.
-Если в нескольких файлах есть `type config`, включите
-`jsonschema { qualified = true }`. Тогда в `orders.ml` получится
-`OrdersConfig`, а в `search.ml` — `SearchConfig`.
-По умолчанию генерация имён выключена. Правила для групп, одинаковых имён
-и отката описаны в [руководстве](doc/quickstart.md#имена-схем).
+| Настройки в `catalog.ml` | Имена схем |
+| --- | --- |
+| `jsonschema` | `CatalogItem`, `CatalogStatus` |
+| `jsonschema { qualified = false }` на обоих типах | `Item`, `Status` |
+| `jsonschema { named = false }` на обоих типах | Анонимные схемы, поле встроено в запись |
+
+Чтобы сохранить публичное имя при переименовании файла, задайте
+`[@@jsonschema.schema_name "OrderState"]` на типе. Правила для вложенных
+модулей и конфликтов описаны в [руководстве](doc/quickstart.md#имена-схем).
 
 Ручной схеме можно дать имя без PPX. Например, если кодек перечисления
 использует функцию `to_string`, сохраните его строковое представление
@@ -252,10 +254,10 @@ match Json_schema.to_yojson_for_typescript Payload.t_jsonschema with
 Из полученного файла можно импортировать оба типа.
 
 ```typescript
-import type { Item, Status } from './item.js';
+import type { CatalogItem, CatalogStatus } from './CatalogItem.js';
 
-const status: Status = ['Running'];
-const item: Item = { id: 1, status };
+const status: CatalogStatus = ['Running'];
+const item: CatalogItem = { id: 1, status };
 ```
 
 Для генерации из полного OpenAPI используйте собственный обработчик
@@ -416,9 +418,9 @@ OpenAPI оптимизирован для чтения: именованные D
 response components с хешами не создаются. Анонимные примитивы и стандартные
 коллекции остаются inline; элементы коллекций могут ссылаться на DTO.
 Явные `schema_name` сохраняются и для scalar/collection codecs.
-При `named = true` компилятор собирает также транзитивные зависимости.
-Даже если операция использует только `Item`, в `components.schemas` попадёт
-и `Status`, а поле получит ссылку `#/components/schemas/Status`.
+Компилятор собирает все именованные зависимости, включая транзитивные.
+Даже если операция использует только `CatalogItem`, в `components.schemas`
+попадёт и `CatalogStatus`. Поле получит ссылку `#/components/schemas/CatalogStatus`.
 Одинаковые path-параметры всех операций пути поднимаются в Path Item.
 Пустые `parameters` и `required`, пустые operation descriptions и description,
 совпадающий с summary, опускаются. `default`, примеры, ограничения и области
@@ -544,7 +546,7 @@ Opium использует отдельный шаг mount: `Compiled.app` во�
 ## Установка из GitHub
 
 Пакеты находятся в одном репозитории и требуют одинаковую версию.
-Скрипт ниже устанавливает текущий релиз `v0.6.1`, а если пакеты уже установлены —
+Скрипт ниже устанавливает релиз `v0.6.2`, а если пакеты уже установлены —
 обновляет их до этой версии, предварительно заменяя существующие pin.
 Для установки всех пакетов нужен switch OCaml 5.1.1 или новее:
 
@@ -562,7 +564,7 @@ typed_endpoint_packages=(
   typed-endpoint-mapper-ppx
 )
 for package in "${typed_endpoint_packages[@]}"; do
-  opam pin add -yn "$package" 'git+https://github.com/prekel/typed-endpoint.git#v0.6.1'
+  opam pin add -yn "$package" 'git+https://github.com/prekel/typed-endpoint.git#v0.6.2'
 done
 opam install "${typed_endpoint_packages[@]}"
 ```

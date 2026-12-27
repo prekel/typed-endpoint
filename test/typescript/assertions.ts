@@ -1,3 +1,4 @@
+import type { CatalogItem, CatalogStatus } from './.generated/CatalogItem.js';
 import type { Item, Status } from './.generated/Item.js';
 import type { StatusT } from './.generated/StatusT.js';
 import type { ManualJob, StatusT as JobStatus, TaskStatus } from './.generated/ManualJob.js';
@@ -43,6 +44,8 @@ type Checks = [
   Expect<Equal<TypescriptFixtureConfig, { code: PublicCode }>>,
   Expect<Equal<Item, { id: number; status: Status }>>,
   Expect<Equal<Status, ['Pending'] | ['Running'] | ['Done']>>,
+  Expect<Equal<CatalogItem, { id: number; status: CatalogStatus }>>,
+  Expect<Equal<CatalogStatus, Status>>,
   Expect<Equal<State, Status>>,
   Expect<Equal<WarehousePart, string>>,
   Expect<Equal<Shipment, { item: Item; state: State; parts: WarehousePart[]; previous?: Status }>>,
