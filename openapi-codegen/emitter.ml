@@ -370,11 +370,18 @@ let pp_response_type fmt r =
 
 let pp_operation ~signature fmt o =
   pp_module
-    ~doc:"Types used by the handler for this operation."
+    ~doc:"Operation identifier and types used by the handler."
     ~signature
     fmt
     o.name
     (fun fmt ->
+       if signature then (
+         pp_doc
+           fmt
+           "OpenAPI [operationId] used by the route, derived from the method and path when omitted.";
+         pp fmt "val operation_id : string@,@,")
+       else
+         pp fmt "let operation_id = %S@,@," (str o.metadata "operationId" (ident o.name));
        pp_module
          ~doc:"Input available after successful decoding."
          ~signature
@@ -721,8 +728,8 @@ let pp_route fmt o =
   List.iter headers ~f:(fun p -> pp fmt "@ |> header (%a)" pp_header p);
   pp
     fmt
-    "@]@,@[<hov 2>|> documented ~operation_id:%S@ ~description:%S"
-    (str o.metadata "operationId" (ident o.name))
+    "@]@,@[<hov 2>|> documented ~operation_id:Operations.%s.operation_id@ ~description:%S"
+    o.name
     (str o.metadata "description" "");
   Option.iter (get o.metadata "summary") ~f:(fun value ->
     pp fmt "@ ~summary:%S" (string o.id value));

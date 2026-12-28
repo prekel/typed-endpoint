@@ -67,6 +67,18 @@ let%expect_test "generated interfaces document the wire and handler contracts" =
       assert (String.is_substring (output files path) ~substring))
 ;;
 
+let%expect_test "an omitted operationId exposes the route's generated identifier" =
+  let files = generate (json {|{"type":"string"}|}) |> require in
+  assert (
+    String.is_substring
+      (output files "operations.ml")
+      ~substring:{|let operation_id = "get_pets"|});
+  assert (
+    String.is_substring
+      (output files "server.ml")
+      ~substring:"~operation_id:Operations.Get_pets.operation_id")
+;;
+
 let%expect_test "declarative names and identities use arbitrary fields" =
   let c =
     config

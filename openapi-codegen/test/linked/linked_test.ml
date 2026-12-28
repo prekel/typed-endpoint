@@ -6,7 +6,7 @@ module O = Linked_api.Operations
 module D = Linked_api.Dto
 module G = Typed_endpoint_openapi
 
-let compiled () =
+let compiled ?interceptors () =
   let store_item () (req : O.Store_item.Request.t) =
     let value : O.Browse.Response_200.t = req.body in
     O.Store_item.Response.Status_201 value
@@ -24,7 +24,34 @@ let compiled () =
     O.Browse.Response.Status_200 item
   in
   S.Shelf.groups ~context:(E.Context.return ()) ~decode_errors:() { browse; store_item }
-  |> E.compile_exn
+  |> E.compile_exn ?interceptors
+;;
+
+let%expect_test "operation ID matches the intercepted route and exported operation" =
+  let observed = ref None in
+  let intercept ~(route_info : Typed_endpoint.Route_info.t) ~request:_ ~next =
+    observed := route_info.operation_id;
+    next ()
+  in
+  let api = compiled ~interceptors:[ intercept ] () in
+  let id = O.Store_item.operation_id in
+  Stdlib.print_endline id;
+  [%expect {| storeItem |}];
+  let response =
+    B.Client.call
+      (E.Compiled.app api)
+      ~headers:[ "content-type", "application/json" ]
+      ~body:{|{"title":"Story"}|}
+      `POST
+      "/shelf"
+  in
+  assert (B.Response.status response = 201);
+  assert (Option.equal String.equal !observed (Some id));
+  let open Yojson.Safe.Util in
+  let operation =
+    E.Compiled.openapi api |> member "paths" |> member "/shelf" |> member "post"
+  in
+  assert (String.equal (member "operationId" operation |> to_string) id)
 ;;
 
 let%expect_test "nullable scalar query distinguishes absent, null and ordinary values" =
