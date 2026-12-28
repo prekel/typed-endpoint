@@ -117,9 +117,9 @@
   (typed-endpoint (= :version))
   (typed-endpoint-testing (and (= :version) :with-test))
   base
-  (dream (= 1.0.0~alpha8))
+  (dream (or (= 1.0.0~alpha8) (= 1.0.1) (= 2.0.0)))
   lwt
-  (ppx_let (>= v0.17.1))
+  (ppx_let (>= v0.17.0))
   yojson)
  (tags
   (http routing openapi dream)))

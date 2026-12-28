@@ -41,19 +41,34 @@ let parse_segment segment =
     Literal (Dream.from_percent_encoded segment)
 ;;
 
-let native_segment = function
+let literal_param path index =
+  (* Dream 2 requires distinct names. Unsafe routes can use names outside
+     the typed capture grammar, including the ones we generate here. *)
+  let rec fresh candidate =
+    let taken = function
+      | Capture name -> String.equal name candidate
+      | Literal _ | Wildcard -> false
+    in
+    if List.exists path ~f:taken then
+      fresh (candidate ^ "@")
+    else
+      candidate
+  in
+  fresh (":@literal" ^ Int.to_string index)
+;;
+
+let native_segment path index = function
   | Capture segment -> segment
   | Wildcard -> "**"
   | Literal value ->
-    (* Dispatch has already checked the exact literal. Dream has no syntax
-       for these literals, so reserve a name outside the typed capture grammar
-       when binding the real parameters for Dream.param. *)
+    (* Dispatch already checked the exact literal. Use a placeholder where
+       Dream's pattern syntax cannot express it, preserving Dream.param. *)
     if
       String.mem value '/'
       || String.is_prefix value ~prefix:":"
       || String.is_prefix value ~prefix:"*"
     then
-      ":@literal"
+      literal_param path index
     else
       value
 ;;
@@ -66,7 +81,7 @@ let route meth path handler =
     | segment :: rest -> parse_segment segment :: parse rest
   in
   let path = parse (String.split path ~on:'/') in
-  let pattern = "/" ^ String.concat ~sep:"/" (List.map path ~f:native_segment) in
+  let pattern = "/" ^ String.concat ~sep:"/" (List.mapi path ~f:(native_segment path)) in
   [ { meth; path; handler = Dream.router [ Dream.any pattern handler ] } ]
 ;;
 
@@ -154,7 +169,7 @@ let rec matches_path pattern path =
 ;;
 
 let router routes request =
-  (* Dream 1.0.0~alpha8 keeps the remaining path here when mounted below a prefix. *)
+  (* Dream.target still includes prefixes consumed by an enclosing router. *)
   let path = (Dream.path [@alert "-deprecated"]) request in
   let meth = Dream.method_to_string (Dream.method_ request) in
   let rec dispatch allowed = function

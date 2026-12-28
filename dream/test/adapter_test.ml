@@ -140,6 +140,43 @@ let () =
 ;;
 
 let () =
+  let route =
+    Unsafe.route ~meth:`GET ~path:"/:@literal1/%3Aid/:@literal1@" ~handler:(fun request ->
+      Dream.respond (Dream.param request "@literal1" ^ Dream.param request "@literal1@"))
+  in
+  let handler =
+    compile_exn [ Group.make [ route ] ] |> Compiled.app |> Typed_endpoint_dream.router
+  in
+  let response = Dream.test handler (Dream.request ~target:"/a/%3Aid/b" "") in
+  assert (String.equal (Lwt_main.run (Dream.body response)) "ab")
+;;
+
+let () =
+  let nested = Dream.router [ Dream.any "/sub/**" handler ] in
+  let request = Dream.request ~target:"/api/sub/v1/priority/fixed" "" in
+  let response = Dream.test ~prefix:"/api" nested request in
+  assert (String.equal (Lwt_main.run (Dream.body response)) "static")
+;;
+
+let () =
+  let call handler =
+    Dream.test handler (Dream.request ~method_:`HEAD ~target:"/priority/fixed" "")
+  in
+  let router routes =
+    compile_exn [ Group.make routes ] |> Compiled.app |> Typed_endpoint_dream.router
+  in
+  let response = call (router [ fixed ]) in
+  assert (Dream.status_to_int (Dream.status response) = 405);
+  assert (Option.equal String.equal (Dream.header response "allow") (Some "GET"));
+  let explicit =
+    Unsafe.route ~meth:`HEAD ~path:"/priority/fixed" ~handler:(fun _ ->
+      Dream.empty `No_Content)
+  in
+  let response = call (router [ fixed; explicit ]) in
+  assert (Dream.status_to_int (Dream.status response) = 204)
+;;
+
+let () =
   let request =
     Dream.request
       ~method_:`POST

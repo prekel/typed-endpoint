@@ -9,7 +9,7 @@
   как отдельную migration с проверкой публичного adapter API.
 - `cohttp-lwt/` — нативный адаптер для Cohttp/Lwt без зависимости от Unix;
   запуск сервера и middleware остаются в приложении.
-- `dream/` — адаптер для Dream 1.0.0~alpha8; Dream API не добавляй в ядро.
+- `dream/` — адаптер для Dream 1.0.0~alpha8, 1.0.1 и 2.0.0. Dream API не добавляй в ядро.
 - `eio/` — нативный direct-style адаптер для cohttp-eio 6.3; собственный router
   остаётся внутренней деталью пакета `typed-endpoint-eio`.
 - `testing/` — framework-free in-memory backend. Не добавляй сюда зависимости

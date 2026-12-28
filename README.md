@@ -13,7 +13,7 @@ OpenAPI 3.1.
 - `typed-endpoint-testing` — прямой in-memory backend для тестов без сервера;
 - `typed-endpoint-opium` — интеграция с Opium >= 0.17.1 и < 0.19.0;
 - `typed-endpoint-cohttp-lwt` — нативная интеграция с Cohttp/Lwt без зависимости от Unix;
-- `typed-endpoint-dream` — интеграция с Dream 1.0.0~alpha8;
+- `typed-endpoint-dream` — интеграция с Dream 1.0.0~alpha8, 1.0.1 и 2.0.0;
 - `typed-endpoint-eio` — direct-style интеграция с cohttp-eio 6.3.
 
 Deriver `typed-endpoint-ppx` перенесён и адаптирован на основе
@@ -714,8 +714,12 @@ opam exec -- dune exec examples/petstore/servers/opium_server.exe
 | `typed-endpoint`, `typed-endpoint-ppx`, `typed-endpoint-testing` | 4.14.1 | — |
 | `typed-endpoint-opium` | 4.14.1 | Opium >= 0.17.1 и < 0.19.0, Cohttp >= 5.3.1 |
 | `typed-endpoint-cohttp-lwt` | 4.14.1 | cohttp-lwt >= 6.3.0; транспорт выбирает приложение |
-| `typed-endpoint-dream` | 5.1.1 | Dream 1.0.0~alpha8 |
+| `typed-endpoint-dream` | 5.1.1 | Dream 1.0.0~alpha8, 1.0.1 или 2.0.0 |
 | `typed-endpoint-eio` | 5.1.1 | cohttp-eio 6.3.0, Eio >= 1.2 |
+
+При переходе на [Dream 1.0.1 или 2.0.0](doc/dream_2.md) учитывайте зависимость
+от Caqti 3. Dream 2 по умолчанию ограничивает тело запроса 10 МиБ и может
+вернуть пустой ответ `413` до вызова обработчика.
 
 Petstore с Opium также работает на OCaml 4.14.1. Один endpoint может принимать
 несколько форматов через `Request.one_of` и выбирать формат ответа через
