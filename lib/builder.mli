@@ -844,6 +844,40 @@ module Encoder : sig
   val binary : ?content_type:string -> encode:('a -> string) -> unit -> 'a t
 end
 
+(** Pure origin-relative URL primitives shared by generated and handwritten routes.
+    Supply decoded capture and query values. Only literals may contain escapes. *)
+module Request_target : sig
+  type wire_value =
+    | Absent
+    | Scalar of string
+    | Collection of string list
+    | Fields of (string * string) list
+
+  type error =
+    | Invalid_static_segment of string
+    | Missing_encoder of string
+    | Invalid_path_value of string
+    | Invalid_query_collection of string
+
+  type target = (string, error) Result.t
+
+  val static_segment : string -> target
+  val capture_string : string -> string -> target
+
+  val query_fields
+    :  string
+    -> [ `Json
+       | `Csv
+       | `Repeated
+       | `Object of [ `Form | `Exploded of string list | `Deep_object of string list ]
+       ]
+         option
+    -> wire_value
+    -> (string list, error) Result.t
+
+  val render_target : string list -> string list -> string
+end
+
 (** Specializes the endpoint DSL to a backend while preserving its native
     effect and application-builder types. *)
 module Make (B : Backend.S) : sig

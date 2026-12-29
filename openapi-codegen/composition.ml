@@ -163,38 +163,12 @@ let object_all_of p ~close branches =
     ]
 ;;
 
-let all_of p ~close ~warn schema branches =
+let all_of p ~close schema branches =
   if List.is_empty branches then
     fail p "allOf" "expected non-empty branch array";
   let own =
     List.filter (fields schema) ~f:(fun (k, _) ->
       not (String.equal k "allOf" || String.equal k "unevaluatedProperties"))
-  in
-  let warn_bounds () =
-    let check path fields =
-      List.iter fields ~f:(fun (key, _) ->
-        if
-          List.mem
-            [ "minimum"
-            ; "maximum"
-            ; "exclusiveMinimum"
-            ; "exclusiveMaximum"
-            ; "multipleOf"
-            ; "minLength"
-            ; "maxLength"
-            ; "pattern"
-            ]
-            key
-            ~equal:String.equal
-        then
-          warn
-            (child path key)
-            "constraint"
-            (key ^ " is retained in OpenAPI but not enforced by the generated codec"))
-    in
-    check p own;
-    List.iteri branches ~f:(fun i b ->
-      check (child (child p "allOf") (Int.to_string i)) (fields b))
   in
   let branches =
     if List.is_empty own then
@@ -217,8 +191,6 @@ let all_of p ~close ~warn schema branches =
     object_all_of p ~close branches
   else if close then
     fail p "allOf" "unevaluatedProperties requires object branches"
-  else (
-    let scalar = scalar_all_of p branches in
-    warn_bounds ();
-    scalar)
+  else
+    scalar_all_of p branches
 ;;

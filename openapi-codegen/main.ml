@@ -16,8 +16,46 @@ let () =
   and report = ref ""
   and keep_going = ref false
   and output = ref "" in
+  let selection = ref Api.Selection.default in
+  let add f = Stdlib.Arg.String (fun s -> selection := f !selection s) in
   let flags =
-    [ ( "--input"
+    [ ( "--include-tag"
+      , add (fun t s -> { t with include_tags = s :: t.include_tags })
+      , "Include a tag (repeatable)" )
+    ; ( "--exclude-tag"
+      , add (fun t s -> { t with exclude_tags = s :: t.exclude_tags })
+      , "Exclude a tag (repeatable)" )
+    ; ( "--include-operation"
+      , add (fun t s -> { t with include_operations = s :: t.include_operations })
+      , "Include an operation ID (repeatable)" )
+    ; ( "--exclude-operation"
+      , add (fun t s -> { t with exclude_operations = s :: t.exclude_operations })
+      , "Exclude an operation ID (repeatable)" )
+    ; ( "--group-by"
+      , Stdlib.Arg.Symbol
+          ( [ "tag"; "path" ]
+          , fun s ->
+              selection
+              := { !selection with
+                   group_by =
+                     (if String.equal s "tag" then
+                        `Tag
+                      else
+                        `Path)
+                 } )
+      , "Group by path or first tag" )
+    ; ( "--emit"
+      , add (fun t s ->
+          let emit =
+            List.map (String.split s ~on:',') ~f:(function
+              | "dto" -> `Dto
+              | "operations" -> `Operations
+              | "server" -> `Server
+              | x -> raise (Stdlib.Arg.Bad ("unknown --emit target: " ^ x)))
+          in
+          { t with emit })
+      , "Comma-separated targets: dto,operations,server" )
+    ; ( "--input"
       , Stdlib.Arg.String (fun path -> inputs := (None, path) :: !inputs)
       , "Input JSON (repeatable)" )
     ; ( "--group-input"
@@ -87,19 +125,9 @@ let () =
     let on_warning diagnostic =
       Stdlib.prerr_endline (prefix ^ "warning: " ^ Api.Diagnostic.to_string diagnostic)
     in
-    let single =
-      match !inputs with
-      | [ (None, _) ] -> true
-      | _ -> false
-    in
     let inputs = List.rev !inputs in
     let read_source (group, path) =
-      let name =
-        if single && Poly.equal command `Generate then
-          ""
-        else
-          Option.value group ~default:(Stdlib.Filename.basename path)
-      in
+      let name = Option.value group ~default:(Stdlib.Filename.basename path) in
       { Api.Source.name; group; document = read path }
     in
     match command with
@@ -111,6 +139,7 @@ let () =
             raise (Stdlib.Arg.Bad "generate-batch does not accept --group-input"))
       in
       Batch.run
+        ~selection:!selection
         ~read
         ~config
         ~config_path
@@ -133,7 +162,24 @@ let () =
       if List.is_empty sources then
         Stdlib.exit 1;
       let files =
-        checked (Api.generate_sources ~config ~on_warning ~collect_errors:true sources)
+        match command, inputs, sources with
+        | `Generate, [ (None, path) ], [ source ] ->
+          checked
+            (Api.generate
+               ~source_name:(Stdlib.Filename.basename path)
+               ~selection:!selection
+               ~config
+               ~on_warning
+               ~collect_errors:true
+               source.document)
+        | _ ->
+          checked
+            (Api.generate_sources
+               ~selection:!selection
+               ~config
+               ~on_warning
+               ~collect_errors:true
+               sources)
       in
       if List.length sources <> List.length inputs then
         Stdlib.exit 1;

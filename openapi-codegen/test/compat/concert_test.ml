@@ -185,3 +185,30 @@ let%expect_test "path and header JSON content uses one JSON value" =
     in
     assert (not (Yojson.Safe.equal schema `Null)))
 ;;
+
+let%expect_test "typed links round-trip JSON, deepObject and both form encodings" =
+  let url : O.Quote.Url.t =
+    { query_seats = [ 2L; 4L ]
+    ; query_extras = Some { additional_properties = [ "parking", 1L ] }
+    ; query_discount = Some { student = true }
+    ; query_section = Some { row = "A & B"; aisle = true }
+    }
+  in
+  let href = O.Quote.href url |> Result.ok |> Option.value_exn in
+  call `GET href;
+  [%expect {| 200 "2/4/A & B/1/student" |}];
+  assert (
+    Result.is_error
+      (O.Quote.href { url with query_section = Some { row = "A,B"; aisle = true } }));
+  assert (
+    Result.is_error
+      (O.Quote.href { url with query_extras = Some { additional_properties = [] } }));
+  assert (Poly.equal (O.Book.href ()) (Ok "/tickets"));
+  let request : O.Inspect.Request.t =
+    { path_batch = [ 42L ]; header_x_label = Some "private" }
+  in
+  assert (
+    Poly.equal
+      (O.Inspect.href (O.Inspect.Url.of_request request))
+      (Ok "/tickets/%5B42%5D"))
+;;

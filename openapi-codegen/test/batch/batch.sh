@@ -53,3 +53,17 @@ expect_error generate --input "$tmp/bad.json" --output-dir "$tmp/out"
 grep -Fq 'bad.json: #/paths/~1a/get/' "$tmp/errors"
 grep -Fq 'bad.json: #/paths/~1b/get/' "$tmp/errors"
 test ! -e "$tmp/out/dto.ml"
+
+mkdir "$tmp/partial"
+"$cli" generate --input "$tmp/good.json" --include-operation get_c --emit dto,operations --group-by tag --output-dir "$tmp/partial"
+test -s "$tmp/partial/operations.mli"
+test ! -e "$tmp/partial/server.ml"
+"$cli" generate-batch --input "$tmp/good.json" --emit dto --output-dir "$tmp/dto"
+test -s "$tmp/dto/good/dto.ml"
+test ! -e "$tmp/dto/good/operations.ml"
+expect_error validate --input "$tmp/good.json" --exclude-operation get_c
+grep -Fq 'no operations selected' "$tmp/errors"
+result=0
+"$cli" generate --input "$tmp/good.json" --emit wrong --output-dir "$tmp/partial" 2>"$tmp/errors" || result=$?
+test "$result" = 2
+grep -Fq 'unknown --emit target' "$tmp/errors"

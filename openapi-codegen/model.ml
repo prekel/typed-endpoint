@@ -149,7 +149,147 @@ let last_segment p text =
   | _ -> fail p "transform" "expected non-empty final segment"
 ;;
 
+let words text =
+  let b = Buffer.create (String.length text * 2) in
+  String.iteri text ~f:(fun i c ->
+    if Char.is_alphanum c then (
+      if Char.is_uppercase c && i > 0 && Char.is_lowercase text.[i - 1] then
+        Buffer.add_char b '_';
+      Buffer.add_char b (Char.lowercase c))
+    else
+      Buffer.add_char b '_');
+  String.split (Buffer.contents b) ~on:'_' |> List.filter ~f:(Fn.non String.is_empty)
+;;
+
+let ident text =
+  let name = String.concat ~sep:"_" (words text) in
+  let name =
+    if String.is_empty name then
+      "value"
+    else
+      name
+  in
+  let name =
+    if Char.is_digit name.[0] then
+      "value_" ^ name
+    else
+      name
+  in
+  if
+    List.mem
+      [ "type"
+      ; "module"
+      ; "open"
+      ; "let"
+      ; "in"
+      ; "match"
+      ; "with"
+      ; "and"
+      ; "rec"
+      ; "object"
+      ; "method"
+      ; "class"
+      ; "val"
+      ; "external"
+      ; "include"
+      ; "end"
+      ; "begin"
+      ; "fun"
+      ; "function"
+      ; "functor"
+      ; "try"
+      ; "exception"
+      ; "if"
+      ; "then"
+      ; "else"
+      ; "true"
+      ; "false"
+      ; "mutable"
+      ; "private"
+      ; "virtual"
+      ; "inherit"
+      ; "initializer"
+      ; "constraint"
+      ; "new"
+      ; "as"
+      ; "assert"
+      ; "lazy"
+      ; "of"
+      ; "or"
+      ; "to"
+      ; "downto"
+      ; "for"
+      ; "while"
+      ; "do"
+      ; "done"
+      ; "sig"
+      ; "struct"
+      ; "when"
+      ; "nonrec"
+      ; "asr"
+      ; "land"
+      ; "lor"
+      ; "lsl"
+      ; "lsr"
+      ; "lxor"
+      ; "mod"
+      ]
+      name
+      ~equal:String.equal
+  then
+    name ^ "_"
+  else
+    name
+;;
+
+let module_name x = String.capitalize (ident x)
+
+module Selection = struct
+  type t =
+    { include_tags : string list
+    ; exclude_tags : string list
+    ; include_operations : string list
+    ; exclude_operations : string list
+    ; group_by : [ `Path | `Tag ]
+    ; emit : [ `Dto | `Operations | `Server ] list
+    }
+
+  let default =
+    { include_tags = []
+    ; exclude_tags = []
+    ; include_operations = []
+    ; exclude_operations = []
+    ; group_by = `Path
+    ; emit = [ `Server ]
+    }
+  ;;
+
+  let server t = List.mem t.emit `Server ~equal:Poly.equal
+  let operations t = server t || List.mem t.emit `Operations ~equal:Poly.equal
+
+  let matches t id tags =
+    let has_tag xs = List.exists xs ~f:(List.mem tags ~equal:String.equal) in
+    let has_id xs = List.mem xs id ~equal:String.equal in
+    (List.is_empty t.include_tags || has_tag t.include_tags)
+    && (List.is_empty t.include_operations || has_id t.include_operations)
+    && not (has_tag t.exclude_tags || has_id t.exclude_operations)
+  ;;
+end
+
 module Config = struct
+  type external_type =
+    { path : string
+    ; target : string
+    ; matcher : [ `Format of string * string | `Select of string * string ]
+    }
+
+  type extension =
+    { key : string
+    ; label : string
+    ; typ : [ `String | `Boolean | `Integer ]
+    ; required : bool
+    }
+
   type selector =
     { select : string
     ; transform : string option
@@ -166,6 +306,10 @@ module Config = struct
     ; unions : [ `Strict | `Variants ]
     ; invalid_name : [ `Strict | `Fallback ]
     ; fallback : [ `Path | `Operation_id | `Tag ]
+    ; external_types : external_type list
+    ; operation_extensions : extension list
+    ; requests : bool
+    ; responses : bool
     ; renames : (string * string) list
     }
 
@@ -180,6 +324,10 @@ module Config = struct
     ; unions = `Strict
     ; invalid_name = `Fallback
     ; fallback = `Path
+    ; external_types = []
+    ; operation_extensions = []
+    ; requests = true
+    ; responses = false
     ; renames = []
     }
   ;;
@@ -194,6 +342,9 @@ module Config = struct
           not
             (List.mem
                [ "naming"
+               ; "external_types"
+               ; "operation_extensions"
+               ; "runtime_validation"
                ; "decode_errors"
                ; "nullable_query"
                ; "object_query"
@@ -265,8 +416,96 @@ module Config = struct
             key, name)
         | _ -> fail p "config" "expected an object of replacement names"
       in
+      let check p keys value =
+        (match value with
+         | `Assoc _ -> ()
+         | _ -> fail p "config" "expected an object");
+        List.iter (fields value) ~f:(fun (k, _) ->
+          if not (List.mem keys k ~equal:String.equal) then
+            fail (child p k) "config" "unknown field")
+      in
+      let required p obj k =
+        match get obj k with
+        | None -> fail (child p k) "config" "missing field"
+        | Some v -> v
+      in
+      let text p obj k = string (child p k) (required p obj k) in
+      let rules name f =
+        let p = child "#/config" name in
+        match get json name with
+        | None -> []
+        | Some (`List xs) -> List.mapi xs ~f:(fun i -> f (child p (Int.to_string i)))
+        | _ -> fail p "config" "expected an array"
+      in
+      let external_types =
+        rules "external_types" (fun path obj ->
+          check path [ "match"; "module" ] obj;
+          let target = text path obj "module" in
+          if
+            not
+              (List.for_all (String.split target ~on:'.') ~f:(fun part ->
+                 (not (String.is_empty part))
+                 && Char.is_uppercase part.[0]
+                 && String.for_all part ~f:(fun c ->
+                   Char.is_alphanum c || Char.equal c '_')))
+          then
+            fail (child path "module") "external_type" "expected an OCaml module path";
+          let m = required path obj "match"
+          and mp = child path "match" in
+          let matcher =
+            if Option.is_some (get m "select") then (
+              check mp [ "select"; "equals" ] m;
+              let pointer = text mp m "select" in
+              ignore (parts mp pointer : string list);
+              `Select (pointer, text mp m "equals"))
+            else (
+              check mp [ "type"; "format" ] m;
+              `Format (text mp m "type", text mp m "format"))
+          in
+          { path; target; matcher })
+      in
+      let operation_extensions =
+        rules "operation_extensions" (fun p obj ->
+          check p [ "key"; "name"; "type"; "required" ] obj;
+          let key = text p obj "key"
+          and label = text p obj "name" in
+          if not (String.is_prefix key ~prefix:"x-" && String.length key > 2) then
+            fail (child p "key") "extension" "expected an x- key";
+          if not (String.equal (ident label) label) then
+            fail (child p "name") "extension" "expected a snake_case OCaml field";
+          let typ =
+            match text p obj "type" with
+            | "string" -> `String
+            | "boolean" -> `Boolean
+            | "integer" -> `Integer
+            | _ -> fail (child p "type") "extension" "expected string, boolean or integer"
+          in
+          let required =
+            match get obj "required" with
+            | None -> false
+            | Some (`Bool b) -> b
+            | _ -> fail (child p "required") "extension" "expected boolean"
+          in
+          { key; label; typ; required })
+      in
+      List.iter
+        [ (fun e -> e.key); (fun e -> e.label) ]
+        ~f:(fun f ->
+          if List.contains_dup (List.map operation_extensions ~f) ~compare:String.compare
+          then
+            fail "#/config/operation_extensions" "extension" "duplicate key or field name");
+      let p = "#/config/runtime_validation" in
+      let runtime = Option.value (get json "runtime_validation") ~default:(`Assoc []) in
+      check p [ "requests"; "responses" ] runtime;
+      let enforce k default =
+        choice runtime p k default [ "manual", false; "enforce", true ]
+      in
       Ok
-        { type_name = parse "type_name"
+        { external_types
+        ; operation_extensions
+        ; requests = enforce "requests" default.requests
+        ; responses = enforce "responses" default.responses
+        ; type_name = parse "type_name"
         ; schema_identity = parse "schema_identity"
         ; decode_errors =
             option
@@ -338,98 +577,16 @@ let extract selector p schema =
       | Some _ -> last_segment p value))
 ;;
 
-let words text =
-  let b = Buffer.create (String.length text * 2) in
-  String.iteri text ~f:(fun i c ->
-    if Char.is_alphanum c then (
-      if Char.is_uppercase c && i > 0 && Char.is_lowercase text.[i - 1] then
-        Buffer.add_char b '_';
-      Buffer.add_char b (Char.lowercase c))
-    else
-      Buffer.add_char b '_');
-  String.split (Buffer.contents b) ~on:'_' |> List.filter ~f:(Fn.non String.is_empty)
-;;
-
-let ident text =
-  let name = String.concat ~sep:"_" (words text) in
-  let name =
-    if String.is_empty name then
-      "value"
-    else
-      name
-  in
-  let name =
-    if Char.is_digit name.[0] then
-      "value_" ^ name
-    else
-      name
-  in
-  if
-    List.mem
-      [ "type"
-      ; "module"
-      ; "open"
-      ; "let"
-      ; "in"
-      ; "match"
-      ; "with"
-      ; "and"
-      ; "rec"
-      ; "object"
-      ; "method"
-      ; "class"
-      ; "val"
-      ; "external"
-      ; "include"
-      ; "end"
-      ; "begin"
-      ; "fun"
-      ; "function"
-      ; "try"
-      ; "exception"
-      ; "if"
-      ; "then"
-      ; "else"
-      ; "true"
-      ; "false"
-      ; "mutable"
-      ; "private"
-      ; "virtual"
-      ; "inherit"
-      ; "initializer"
-      ; "constraint"
-      ; "new"
-      ; "as"
-      ; "assert"
-      ; "lazy"
-      ; "of"
-      ; "or"
-      ; "to"
-      ; "downto"
-      ; "for"
-      ; "while"
-      ; "do"
-      ; "done"
-      ; "sig"
-      ; "struct"
-      ; "when"
-      ; "nonrec"
-      ]
-      name
-      ~equal:String.equal
-  then
-    name ^ "_"
-  else
-    name
-;;
-
-let module_name x = String.capitalize (ident x)
-
 type node =
   { id : string
   ; base : string
   ; mutable name : string
   ; schema : Yojson.Safe.t
+  ; external_type : Config.external_type option
+  ; pointer : string
+  ; source : string
+  ; references : (string * string) list
+  ; validation : Yojson.Safe.t
   ; source_schema : Yojson.Safe.t
   ; response : bool
   ; kind : kind
@@ -487,11 +644,60 @@ type operation =
   ; mutable name : string
   ; group : string
   ; metadata : Yojson.Safe.t
+  ; operation_id : string
+  ; source : string
+  ; pointer : string
+  ; extensions : (string * string) list
   ; source_document : Yojson.Safe.t
   ; params : parameter list
   ; body : node option
   ; responses : response list
   ; errors : int list
+  }
+
+let route_parts o =
+  let path_parts =
+    String.split o.path ~on:'/' |> List.filter ~f:(Fn.non String.is_empty)
+  in
+  let path_params =
+    List.filter_map path_parts ~f:(fun segment ->
+      if String.is_prefix segment ~prefix:"{" && String.is_suffix segment ~suffix:"}" then (
+        let wire = String.sub segment ~pos:1 ~len:(String.length segment - 2) in
+        match
+          List.find o.params ~f:(fun p ->
+            String.equal p.location "path" && String.equal p.wire wire)
+        with
+        | Some p -> Some p
+        | None -> fail o.id "path" (Stdlib.Printf.sprintf "missing parameter %s" wire))
+      else
+        None)
+  in
+  if
+    List.length path_params
+    <> List.count o.params ~f:(fun p -> String.equal p.location "path")
+  then
+    fail o.id "path" "path parameters do not match template";
+  let query = List.filter o.params ~f:(fun p -> String.equal p.location "query")
+  and headers = List.filter o.params ~f:(fun p -> String.equal p.location "header") in
+  path_parts, path_params, query, headers
+;;
+
+type schema_use =
+  { dto : node
+  ; source_name : string
+  ; at : string
+  ; origin : string option
+  ; json : Yojson.Safe.t
+  ; resolved : Yojson.Safe.t
+  }
+
+type contract =
+  { config : Config.t
+  ; selection : Selection.t
+  ; root : Yojson.Safe.t
+  ; ordered : node list
+  ; operations : operation list
+  ; schemas : schema_use list
   }
 
 let schema_fields =
@@ -593,6 +799,7 @@ let is_schema_field ~modern k =
            ; "$id"
            ; "$comment"
            ; "propertyNames"
+           ; "dependentRequired"
            ; "if"
            ; "then"
            ; "else"
@@ -661,6 +868,23 @@ let project ~response json =
              ( "patternProperties"
              , `Assoc
                  (List.map patterns ~f:(fun (pattern, value) -> pattern, visit value)) )
+           | "dependentRequired", `Assoc entries ->
+             ( "dependentRequired"
+             , `Assoc
+                 (List.filter_map entries ~f:(fun (key, values) ->
+                    let keep name = not (List.mem excluded name ~equal:String.equal) in
+                    if keep key then
+                      Some
+                        ( key
+                        , match values with
+                          | `List xs ->
+                            `List
+                              (List.filter xs ~f:(function
+                                 | `String v -> keep v
+                                 | _ -> true))
+                          | _ -> values )
+                    else
+                      None)) )
            | "required", `List names ->
              ( "required"
              , `List
@@ -671,7 +895,8 @@ let project ~response json =
              "allOf", `List (List.map branches ~f:(visit ~excluded))
            | (("anyOf" | "oneOf") as key), `List branches ->
              key, `List (List.map branches ~f:(fun value -> visit value))
-           | (("items" | "additionalProperties") as key), value -> key, visit value
+           | ( (("items" | "additionalProperties" | "if" | "then" | "else" | "not") as key)
+             , value ) -> key, visit value
            | field -> field))
     | value -> value
   in
@@ -947,7 +1172,14 @@ let rec json_schema json =
               `List (List.map (list v) ~f:json_schema)
             else if
               List.mem
-                [ "items"; "additionalProperties"; "propertyNames" ]
+                [ "items"
+                ; "additionalProperties"
+                ; "propertyNames"
+                ; "if"
+                ; "then"
+                ; "else"
+                ; "not"
+                ]
                 k
                 ~equal:String.equal
             then

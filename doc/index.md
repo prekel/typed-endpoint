@@ -26,7 +26,7 @@ PPX [именует схемы](quickstart.md#имена-схем) по умол
 Построение URL и OpenAPI Links из одной декларации перехода описано в
 [ADR 0003](adr/0003-typed-hypermedia-relations.md).
 
-[ADR 0004](adr/0004-extensible-openapi-codegen.md) предлагает общий контракт,
+[ADR 0004](adr/0004-extensible-openapi-codegen.md) описывает общий контракт,
 внешние типы DTO и композицию генераторов для OpenAPI-first.
 В [руководстве по JSON-фильтрам](openapi_filter_codegen.md) показано, как
 использовать `x-domain` и `typed-sql` с текущей версией библиотеки.
@@ -34,7 +34,7 @@ PPX [именует схемы](quickstart.md#имена-схем) по умол
 [ADR 0005](adr/0005-response-content-negotiation.md) описывает типизированные
 кодеки приложения, выбор декодера по `Content-Type` и формата ответа по `Accept`.
 
-[ADR 0006](adr/0006-openapi-operation-catalogue.md) предлагает для OpenAPI-first
+[ADR 0006](adr/0006-openapi-operation-catalogue.md) описывает для OpenAPI-first
 типизированный каталог операций, построение URL, выборочную генерацию,
 привязку внешних типов, доступ к `x-*` и проверку запросов и ответов.
 

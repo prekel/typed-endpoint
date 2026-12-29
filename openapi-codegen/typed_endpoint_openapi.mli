@@ -26,7 +26,7 @@ module Config : sig
   type t
 
   (** No metadata selectors. Names and identities come from local references
-      or operation locations. Runtime and serialization overrides are disabled. *)
+      or operation locations. Requests enforce constraints, responses use manual validation. *)
   val default : t
 
   (** Parses a JSON configuration object. Missing options use {!default}.
@@ -39,7 +39,10 @@ module Config : sig
       [unions="variants"] permits provably disjoint untagged branches.
       [closed_all_of="merge"] extends closed object branches with sibling
       properties. [schema_constraints="warn"] preserves unsupported conditional
-      constraints in OpenAPI without enforcing them. Use [on_warning] to
+      constraints in OpenAPI without enforcing them. [runtime_validation] selects
+      [enforce] or [manual] independently for requests and responses.
+      [operation_extensions] declares typed catalogue fields. [external_types]
+      binds JSON schemas to application modules implementing [Json_payload.S]. Use [on_warning] to
       collect diagnostics about changed semantics.
 
       [naming.invalid_name] defaults to ["fallback"] for unusable type names.
@@ -71,15 +74,33 @@ module Generated_file : sig
     }
 end
 
+(** Filters are evaluated before traversing operation schemas. Includes
+    intersect across categories. Exclusions win. Targets include dependencies. *)
+module Selection : sig
+  type t =
+    { include_tags : string list
+    ; exclude_tags : string list
+    ; include_operations : string list
+    ; exclude_operations : string list
+    ; group_by : [ `Path | `Tag ]
+    ; emit : [ `Dto | `Operations | `Server ] list
+    }
+
+  val default : t
+end
+
 (** Generates from OpenAPI 3.0.3, 3.1.2 or 3.2.1. Other patch
     versions use the rules of their minor version. Later 3.x versions use
     3.2.1 rules. Both fallbacks call [on_warning] once per document (ignored
     by default). Document-local JSON Pointer references are resolved before
     generation. Cycles and external resources produce diagnostics.
     [collect_errors] gathers independent failures as in [validate] when true.
-    By default the first error stops generation. *)
+    By default the first error stops generation. [source_name] identifies
+    the document in generated validation errors, without changing DTO names. *)
 val generate
-  :  ?config:Config.t
+  :  ?source_name:string
+  -> ?selection:Selection.t
+  -> ?config:Config.t
   -> ?on_warning:(Diagnostic.t -> unit)
   -> ?collect_errors:bool
   -> Yojson.Safe.t
@@ -92,7 +113,8 @@ val generate
     generated group also exposes [openapi_config] from its first source.
     Version warnings follow [generate] and include the source name in [path]. *)
 val generate_sources
-  :  ?config:Config.t
+  :  ?selection:Selection.t
+  -> ?config:Config.t
   -> ?on_warning:(Diagnostic.t -> unit)
   -> ?collect_errors:bool
   -> Source.t list
@@ -102,7 +124,8 @@ val generate_sources
     diagnostics in traversal order. Invalid prerequisites can prevent some
     dependent checks. Warnings use the same callback as [generate]. *)
 val validate
-  :  ?config:Config.t
+  :  ?selection:Selection.t
+  -> ?config:Config.t
   -> ?on_warning:(Diagnostic.t -> unit)
   -> Yojson.Safe.t
   -> (unit, Diagnostic.t list) Result.t
@@ -110,7 +133,73 @@ val validate
 (** Like [validate], including the shared checks performed by [generate_sources].
     A diagnostic for a path parameter shared by several operations appears once. *)
 val validate_sources
-  :  ?config:Config.t
+  :  ?selection:Selection.t
+  -> ?config:Config.t
   -> ?on_warning:(Diagnostic.t -> unit)
   -> Source.t list
   -> (unit, Diagnostic.t list) Result.t
+
+(** Selected operation with its final OCaml name and original extensions. *)
+module Operation : sig
+  type t
+
+  val name : t -> string
+  val operation_id : t -> string
+  val meth : t -> string
+  val path : t -> string
+  val group : t -> string
+  val source : t -> string
+  val pointer : t -> string
+  val extensions : t -> (string * Yojson.Safe.t) list
+  val extension : t -> name:string -> Yojson.Safe.t option
+end
+
+(** One schema use. [pointer] locates the use and [origin] the local reference
+    target, when available. [json] preserves the original annotations. *)
+module Schema : sig
+  type t
+
+  val name : t -> string
+  val identity : t -> string
+  val source : t -> string
+  val pointer : t -> string
+  val origin : t -> string option
+  val json : t -> Yojson.Safe.t
+
+  (** Includes inherited annotations from referenced definitions. *)
+  val resolved : t -> Yojson.Safe.t
+
+  val extensions : t -> (string * Yojson.Safe.t) list
+  val extension : t -> name:string -> Yojson.Safe.t option
+end
+
+(** Read-only model shared by generators. *)
+module Contract : sig
+  type t
+
+  val parse
+    :  ?selection:Selection.t
+    -> ?config:Config.t
+    -> ?on_warning:(Diagnostic.t -> unit)
+    -> Source.t list
+    -> (t, Diagnostic.t list) Result.t
+
+  val schemas : t -> Schema.t list
+  val operations : t -> Operation.t list
+end
+
+val generate_contract : Contract.t -> (Generated_file.t list, Diagnostic.t list) Result.t
+
+(** Compose pure generators in order, rejecting invalid or duplicate paths. *)
+module Generator : sig
+  module type S = sig
+    val generate : Contract.t -> (Generated_file.t list, Diagnostic.t list) Result.t
+  end
+
+  val run
+    :  (module S) list
+    -> Contract.t
+    -> (Generated_file.t list, Diagnostic.t list) Result.t
+end
+
+module Server_codegen : Generator.S

@@ -6,6 +6,8 @@
   model
   resolver
   composition
+  constraints
+  runtime_source
   generator
   emitter
   support_source)
@@ -13,6 +15,8 @@
   model
   resolver
   composition
+  constraints
+  runtime_source
   generator
   emitter
   support_source)
@@ -26,3 +30,17 @@
  (package typed-endpoint-openapi)
  (modules main batch)
  (libraries base yojson unix typed-endpoint-openapi))
+
+; Compile the runtime into the generator so emitted files only need the core.
+
+(rule
+ (target runtime_source.ml)
+ (action
+  (with-stdout-to
+   %{target}
+   (progn
+    (echo "let ml = {runtime|\n")
+    (cat %{dep:templates/runtime.ml})
+    (echo "|runtime}\nlet mli = {runtime|\n")
+    (cat %{dep:templates/runtime.mli})
+    (echo "|runtime}\n")))))

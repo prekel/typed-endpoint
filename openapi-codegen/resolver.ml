@@ -7,14 +7,24 @@ type t =
   { root : Yojson.Safe.t
   ; config : Config.t
   ; modern : bool
+  ; references : (string, string) Hashtbl.t
+  ; originals : (string, Yojson.Safe.t) Hashtbl.t
   ; origins : (string, string) Hashtbl.t
   ; warn : string -> string -> string -> unit
   }
 
 let create ~root ~config ~modern ~warn =
-  { root; config; modern; warn; origins = Hashtbl.create (module String) }
+  { root
+  ; config
+  ; modern
+  ; warn
+  ; references = Hashtbl.create (module String)
+  ; originals = Hashtbl.create (module String)
+  ; origins = Hashtbl.create (module String)
+  }
 ;;
 
+let original t path = Hashtbl.find t.originals path
 let origin t path = Hashtbl.find t.origins path
 
 let pointer path ref_ =
@@ -86,9 +96,38 @@ let rec follow t ~schema path seen value =
       | _ -> fail p "reference" "cannot apply annotations to a boolean schema")
 ;;
 
+let remember t path seen = function
+  | target :: _ as chain when List.length chain > List.length seen ->
+    Hashtbl.set t.references ~key:path ~data:target
+  | _ -> ()
+;;
+
+let locations t path =
+  let rec base p suffix =
+    match Hashtbl.find t.references p with
+    | Some ref_ -> ref_ ^ suffix
+    | None ->
+      (match String.rsplit2 p ~on:'/' with
+       | None -> path
+       | Some (parent, key) -> base parent ("/" ^ key ^ suffix))
+  in
+  let refs =
+    Hashtbl.to_alist t.references
+    |> List.filter_map ~f:(fun (k, v) ->
+      if String.is_prefix k ~prefix:(path ^ "/") then
+        Some (String.drop_prefix k (String.length path), v)
+      else
+        None)
+    |> List.sort ~compare:(fun (a, _) (b, _) -> String.compare b a)
+  in
+  base path "", refs
+;;
+
 let object_ t path value =
   match follow t ~schema:false path [] value with
-  | _, (`Assoc _ as resolved) -> resolved
+  | chain, (`Assoc _ as resolved) ->
+    remember t path [] chain;
+    resolved
   | _ -> fail path "type" "expected an OpenAPI object"
 ;;
 
@@ -221,28 +260,14 @@ let expand_closed_branches t path schema =
 
 let schema t ~report path value =
   let rec visit seen path value =
+    Hashtbl.set t.originals ~key:path ~data:value;
     let chain, resolved = follow t ~schema:true path seen value in
+    remember t path seen chain;
     (match fields value, chain with
      | [ ("$ref", _) ], target :: _ -> Hashtbl.set t.origins ~key:path ~data:target
      | _ -> ());
     let resolved = discriminator t path resolved in
     let invalid = ref false in
-    List.iter (fields resolved) ~f:(fun (key, _) ->
-      if List.mem [ "if"; "then"; "else"; "not" ] key ~equal:String.equal then (
-        let p = child path key in
-        match t.config.schema_constraints with
-        | `Strict ->
-          invalid := true;
-          report
-            p
-            "constraint"
-            ("unsupported runtime constraint " ^ key
-           ^ "; use schema_constraints=warn to retain it in OpenAPI only")
-        | `Warn ->
-          t.warn
-            p
-            "constraint"
-            (key ^ " is retained in OpenAPI but not enforced by the generated codec")));
     let result =
       schema_map resolved ~f:(fun suffix json ->
         try visit chain (path ^ "/" ^ suffix) json with

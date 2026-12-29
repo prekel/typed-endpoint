@@ -910,6 +910,91 @@ module Encoder = struct
   ;;
 end
 
+module Request_target = struct
+  type wire_value =
+    | Absent
+    | Scalar of string
+    | Collection of string list
+    | Fields of (string * string) list
+
+  let field_parts fields = List.concat_map fields ~f:(fun (k, v) -> [ k; v ])
+
+  type error =
+    | Invalid_static_segment of string
+    | Missing_encoder of string
+    | Invalid_path_value of string
+    | Invalid_query_collection of string
+
+  type target = (string, error) Result.t
+
+  let escape ~allowed =
+    String.concat_map ~f:(fun byte ->
+      if allowed byte then
+        String.of_char byte
+      else
+        Printf.sprintf "%%%02X" (Char.to_int byte))
+  ;;
+
+  let encode = escape ~allowed:Contract.uri_unreserved
+  let is_dot_segment segment = String.equal segment "." || String.equal segment ".."
+
+  let static_segment segment =
+    let normalized =
+      String.lowercase segment |> String.substr_replace_all ~pattern:"%2e" ~with_:"."
+    in
+    if Contract.valid_group_prefix_segment segment && not (is_dot_segment normalized) then
+      Ok
+        (escape
+           ~allowed:(fun byte ->
+             Contract.uri_unreserved byte
+             || Contract.uri_sub_delimiter byte
+             || String.mem "%:@" byte)
+           segment)
+    else
+      Error (Invalid_static_segment segment)
+  ;;
+
+  let capture_string name value =
+    (* Uri.path treats a decoded slash on its own as a segment separator. *)
+    if String.is_empty value || is_dot_segment value || String.equal value "/" then
+      Error (Invalid_path_value name)
+    else
+      Ok (encode value)
+  ;;
+
+  let query_fields name encoding wire =
+    let field = encode name ^ "=" in
+    let occurrence value = field ^ encode value in
+    let csv values =
+      if List.exists values ~f:(fun value -> String.mem value ',') then
+        Error (Invalid_query_collection name)
+      else
+        Ok [ field ^ (List.map values ~f:encode |> String.concat ~sep:",") ]
+    in
+    match encoding, wire with
+    | _, Absent -> Ok []
+    | (None | Some `Json), Scalar value -> Ok [ occurrence value ]
+    | Some `Repeated, Collection (_ :: _ as values) -> Ok (List.map values ~f:occurrence)
+    | Some `Csv, Collection (_ :: _ as values) -> csv values
+    | Some (`Object `Form), Fields (_ :: _ as fields) -> csv (field_parts fields)
+    | Some (`Object encoding), Fields (_ :: _ as fields) ->
+      let members = Contract.query_members name encoding in
+      List.map fields ~f:(fun (key, value) ->
+        match List.Assoc.find members key ~equal:String.equal with
+        | None -> Error (Invalid_query_collection name)
+        | Some wire -> Ok (encode wire ^ "=" ^ encode value))
+      |> Result.all
+    | _ -> Error (Invalid_query_collection name)
+  ;;
+
+  let render_target segments query =
+    let path = "/" ^ String.concat ~sep:"/" segments in
+    match query with
+    | [] -> path
+    | _ -> path ^ "?" ^ String.concat ~sep:"&" query
+  ;;
+end
+
 module Make (B : Backend.S) = struct
   module Io = B.Io
   open Io.Let_syntax
@@ -968,11 +1053,7 @@ module Make (B : Backend.S) = struct
       name, Typed_query (id, codec, to_values)
   ;;
 
-  type wire_value =
-    | Absent
-    | Scalar of string
-    | Collection of string list
-    | Fields of (string * string) list
+  open Request_target
 
   type parameter_key =
     { id : int
@@ -1503,8 +1584,6 @@ module Make (B : Backend.S) = struct
       Some decoded
     | _ -> Error "incompatible query representation"
   ;;
-
-  let field_parts fields = List.concat_map fields ~f:(fun (k, v) -> [ k; v ])
 
   let parse_query ~name codec req =
     let open Result.Let_syntax in
@@ -2838,49 +2917,7 @@ module Make (B : Backend.S) = struct
   ;;
 
   module Href = struct
-    type error =
-      | Invalid_static_segment of string
-      | Missing_encoder of string
-      | Invalid_path_value of string
-      | Invalid_query_collection of string
-
-    type target = (string, error) Result.t
-
-    let escape ~allowed =
-      String.concat_map ~f:(fun byte ->
-        if allowed byte then
-          String.of_char byte
-        else
-          Printf.sprintf "%%%02X" (Char.to_int byte))
-    ;;
-
-    let encode = escape ~allowed:Contract.uri_unreserved
-    let is_dot_segment segment = String.equal segment "." || String.equal segment ".."
-
-    let static_segment segment =
-      let normalized =
-        String.lowercase segment |> String.substr_replace_all ~pattern:"%2e" ~with_:"."
-      in
-      if Contract.valid_group_prefix_segment segment && not (is_dot_segment normalized)
-      then
-        Ok
-          (escape
-             ~allowed:(fun byte ->
-               Contract.uri_unreserved byte
-               || Contract.uri_sub_delimiter byte
-               || String.mem "%:@" byte)
-             segment)
-      else
-        Error (Invalid_static_segment segment)
-    ;;
-
-    let capture_string name value =
-      (* Uri.path treats a decoded slash on its own as a segment separator. *)
-      if String.is_empty value || is_dot_segment value || String.equal value "/" then
-        Error (Invalid_path_value name)
-      else
-        Ok (encode value)
-    ;;
+    include Request_target
 
     let capture name codec value =
       match codec.to_string with
@@ -2888,43 +2925,10 @@ module Make (B : Backend.S) = struct
       | Some to_string -> capture_string name (to_string value)
     ;;
 
-    let query_fields name encoding wire =
-      let field = encode name ^ "=" in
-      let occurrence value = field ^ encode value in
-      let csv values =
-        if List.exists values ~f:(fun value -> String.mem value ',') then
-          Error (Invalid_query_collection name)
-        else
-          Ok [ field ^ (List.map values ~f:encode |> String.concat ~sep:",") ]
-      in
-      match encoding, wire with
-      | _, Absent -> Ok []
-      | (None | Some `Json), Scalar value -> Ok [ occurrence value ]
-      | Some `Repeated, Collection (_ :: _ as values) ->
-        Ok (List.map values ~f:occurrence)
-      | Some `Csv, Collection (_ :: _ as values) -> csv values
-      | Some (`Object `Form), Fields (_ :: _ as fields) -> csv (field_parts fields)
-      | Some (`Object encoding), Fields (_ :: _ as fields) ->
-        let members = Contract.query_members name encoding in
-        List.map fields ~f:(fun (key, value) ->
-          match List.Assoc.find members key ~equal:String.equal with
-          | None -> Error (Invalid_query_collection name)
-          | Some wire -> Ok (encode wire ^ "=" ^ encode value))
-        |> Result.all
-      | _ -> Error (Invalid_query_collection name)
-    ;;
-
     let query_values name codec value =
       match encode_query codec with
       | None -> Error (Missing_encoder name)
       | Some encode -> query_fields name (parameter_encoding codec) (encode value)
-    ;;
-
-    let render_target segments query =
-      let path = "/" ^ String.concat ~sep:"/" segments in
-      match query with
-      | [] -> path
-      | _ -> path ^ "?" ^ String.concat ~sep:"&" query
     ;;
 
     let of_uri ?(prefix = []) (type h) (uri : (_, h, target) uri) : h =

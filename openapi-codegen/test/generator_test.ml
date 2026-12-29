@@ -749,27 +749,15 @@ let%expect_test "a missing or malformed name can fall back without changing iden
       ~substring:"module Search_get_response_200 : sig")
 ;;
 
-let%expect_test "runtime constraint opt-in warns and keeps the exported JSON" =
+let%expect_test "supported conditions are enforced and unsupported patterns need opt-in" =
   let doc =
     modern
       (json
          {|{"type":"string","if":{"minLength":1},"then":{"maxLength":5},"else":{"const":""},"not":{"const":"x"}}|})
   in
-  print_error (G.validate doc);
-  [%expect
-    {|
-    #/paths/~1pets/get/responses/200/content/application~1json/schema/if [constraint]: unsupported runtime constraint if; use schema_constraints=warn to retain it in OpenAPI only
-    #/paths/~1pets/get/responses/200/content/application~1json/schema/then [constraint]: unsupported runtime constraint then; use schema_constraints=warn to retain it in OpenAPI only
-    #/paths/~1pets/get/responses/200/content/application~1json/schema/else [constraint]: unsupported runtime constraint else; use schema_constraints=warn to retain it in OpenAPI only
-    #/paths/~1pets/get/responses/200/content/application~1json/schema/not [constraint]: unsupported runtime constraint not; use schema_constraints=warn to retain it in OpenAPI only |}];
   let c = config {|{"schema_constraints":"warn"}|} in
-  let files = G.generate ~config:c ~on_warning:print_warning doc |> require in
-  [%expect
-    {|
-    #/paths/~1pets/get/responses/200/content/application~1json/schema/if [constraint]: if is retained in OpenAPI but not enforced by the generated codec
-    #/paths/~1pets/get/responses/200/content/application~1json/schema/then [constraint]: then is retained in OpenAPI but not enforced by the generated codec
-    #/paths/~1pets/get/responses/200/content/application~1json/schema/else [constraint]: else is retained in OpenAPI but not enforced by the generated codec
-    #/paths/~1pets/get/responses/200/content/application~1json/schema/not [constraint]: not is retained in OpenAPI but not enforced by the generated codec |}];
+  let files = G.generate ~on_warning:print_warning doc |> require in
+  [%expect {||}];
   List.iter [ "if"; "then"; "else"; "not" ] ~f:(fun key ->
     assert (String.is_substring (output files "dto.ml") ~substring:("\\\"" ^ key ^ "\\\"")));
   let patterned =
@@ -882,8 +870,7 @@ let%expect_test "scalar intersections keep constraints visible and narrow enums"
          {|{"allOf":[{"type":"string","enum":["a","b"]},{"enum":["b","c"],"minLength":1}]}|})
   in
   let files = G.generate ~on_warning:print_warning doc |> require in
-  [%expect
-    {| #/paths/~1pets/get/responses/200/content/application~1json/schema/allOf/1/minLength [constraint]: minLength is retained in OpenAPI but not enforced by the generated codec |}];
+  [%expect {||}];
   let dto = output files "dto.mli" in
   assert (String.is_substring dto ~substring:"| B");
   assert (not (String.is_substring dto ~substring:"| A"));
@@ -913,4 +900,197 @@ let%expect_test "local path items and response headers use operation names" =
     String.is_substring
       (output files "dto.mli")
       ~substring:"module Browse_response_200 : sig")
+;;
+
+let selected =
+  json
+    {|{
+ "openapi":"3.1.2","paths":{
+ "/a":{"get":{"operationId":"readA","tags":["catalog","public"],"x-note":null,"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"string","x-tag":"label"}}}}}}},
+ "/b":{"get":{"operationId":"readB","tags":["internal","public"],"responses":{"200":{"description":"Broken","content":{"application/json":{"schema":{"$ref":"#/missing"}}}}}}},
+ "/c":{"get":{"tags":["admin"],"security":[{"auth":[]}],"responses":{"204":{"description":"No content"}}}}
+ }}|}
+;;
+
+let selection =
+  { G.Selection.default with
+    include_tags = [ "public" ]
+  ; exclude_tags = [ "internal" ]
+  ; group_by = `Tag
+  }
+;;
+
+let%expect_test
+    "selection precedes resolution, retains source metadata and controls targets"
+  =
+  let input = { G.Source.name = "api"; document = selected; group = None } in
+  let contract = G.Contract.parse ~selection [ input ] |> require in
+  let op = List.hd_exn (G.Contract.operations contract) in
+  assert (String.equal (G.Operation.group op) "Catalog");
+  assert (String.equal (G.Operation.operation_id op) "readA");
+  assert (Poly.equal (G.Operation.extension op ~name:"x-note") (Some `Null));
+  assert (Option.is_none (G.Operation.extension op ~name:"x-missing"));
+  let use = List.hd_exn (G.Contract.schemas contract) in
+  assert (Poly.equal (G.Schema.extension use ~name:"x-tag") (Some (`String "label")));
+  let grouped =
+    G.Contract.parse ~selection [ { input with group = Some "custom" } ] |> require
+  in
+  assert (
+    String.equal
+      (G.Operation.group (List.hd_exn (G.Contract.operations grouped)))
+      "Custom");
+  let files = G.Generator.run [ (module G.Server_codegen) ] contract |> require in
+  assert (String.is_substring (output files "server.mli") ~substring:"module Catalog");
+  List.iter
+    [ [ `Dto ], 4; [ `Operations ], 6; [ `Dto; `Operations ], 6; [ `Server ], 8 ]
+    ~f:(fun (emit, n) ->
+      let files =
+        G.generate
+          ~selection:{ selection with emit; include_operations = [ "readA"; "readB" ] }
+          selected
+        |> require
+      in
+      assert (List.length files = n);
+      assert (not (String.is_substring (output files "dto.ml") ~substring:"missing")));
+  print_error
+    (G.Generator.run [ (module G.Server_codegen); (module G.Server_codegen) ] contract);
+  [%expect {| support.ml [file]: duplicate output path |}]
+;;
+
+let%expect_test "selection diagnostics and server-only authorization checks" =
+  let check selection = G.validate ~selection selected in
+  print_error (check { selection with include_operations = [ "readB" ] });
+  [%expect {| #/paths [selection]: no operations selected |}];
+  print_error (check { selection with include_operations = [ "unknown" ] });
+  [%expect {| #/selection [operation_id]: unknown operationId unknown |}];
+  let secured = { G.Selection.default with include_operations = [ "get_c" ] } in
+  print_error (check secured);
+  [%expect {| #/paths/~1c/get [security]: authorization generation is deferred |}];
+  require
+    (G.validate
+       ~on_warning:print_warning
+       ~selection:{ secured with emit = [ `Operations ] }
+       selected);
+  [%expect {| #/paths/~1c/get [security]: authorization generation is deferred |}];
+  require
+    (G.validate
+       ~on_warning:print_warning
+       ~selection:{ selection with exclude_tags = [ "unused"; "internal" ] }
+       selected);
+  [%expect {| #/selection [tag]: unknown tag unused |}]
+;;
+
+let%expect_test "computed IDs participate in uniqueness and reserved names are escaped" =
+  let doc id =
+    json
+      (Stdlib.Printf.sprintf
+         {|{"openapi":"3.1.2","paths":{"/a":{"get":{"responses":{"200":{}}}},"/b":{"get":{"operationId":"%s","responses":{"200":{}}}}}}|}
+         id)
+  in
+  print_error (G.validate (doc "get_a"));
+  [%expect
+    {|
+ #/paths/~1a/get [operation_id]: duplicate operationId get_a
+ #/paths/~1b/get [operation_id]: duplicate operationId get_a |}];
+  List.iter [ "Pack"; "Metadata"; "Extensions"; "getA" ] ~f:(fun id ->
+    let ops = output (require (G.generate (doc id))) "operations.ml" in
+    assert (String.is_substring ops ~substring:"__"));
+  print_error (G.generate (doc ""));
+  [%expect
+    {| #/paths/~1b/get/operationId [operation_id]: expected a nonempty operationId |}]
+;;
+
+let%expect_test "extension type, external codec and validation rule diagnostics" =
+  let check raw = print_error (G.validate ~selection ~config:(config raw) selected) in
+  check {|{"operation_extensions":[{"key":"x-note","name":"note","type":"string"}]}|};
+  [%expect {| #/paths/~1a/get/x-note [extension]: unexpected extension type |}];
+  check
+    {|{"operation_extensions":[{"key":"x-id","name":"id","type":"integer","required":true}]}|};
+  [%expect {| #/paths/~1a/get/x-id [extension]: missing required extension |}];
+  check
+    {|{"external_types":[{"match":{"select":"/x-tag","equals":"label"},"module":"A"},{"match":{"select":"/x-tag","equals":"label"},"module":"B"}]}|};
+  [%expect
+    {| #/paths/~1a/get/responses/200/content/application~1json/schema [external_type]: multiple matching rules: #/config/external_types/0, #/config/external_types/1 |}];
+  print_error
+    (G.Config.of_yojson (json {|{"external_types":[{"match":{},"module":"Bad ()"}]}|}));
+  [%expect
+    {| #/config/external_types/0/module [external_type]: expected an OCaml module path |}];
+  let doc = modern (json {|{"type":"string","pattern":"[a-z]+"}|}) in
+  print_error (G.validate doc);
+  [%expect
+    {| #/paths/~1pets/get/responses/200/content/application~1json/schema/pattern [constraint]: unsupported pattern; use a literal with optional ^ and $ anchors or .* |}];
+  require
+    (G.validate
+       ~config:(config {|{"schema_constraints":"warn"}|})
+       ~on_warning:print_warning
+       doc);
+  [%expect
+    {| #/paths/~1pets/get/responses/200/content/application~1json/schema/pattern [constraint]: unsupported pattern; use a literal with optional ^ and $ anchors or .*; retained in OpenAPI only |}]
+;;
+
+let%expect_test "external types apply to nullable payloads and fail on headers" =
+  let config =
+    config
+      {|{"external_types":[{"match":{"select":"/x-domain/id","equals":"Label"},"module":"App.Label"}]}|}
+  in
+  let doc =
+    modern
+      (json {|{"anyOf":[{"type":"string"},{"type":"null"}],"x-domain":{"id":"Label"}}|})
+  in
+  let files = require (G.generate ~config doc) in
+  let dto = output files "dto.mli" in
+  assert (String.is_substring dto ~substring:"type t = App.Label.t");
+  assert (String.is_substring dto ~substring:".t option");
+  let header =
+    replace
+      doc
+      "paths"
+      (json
+         {|{"/a":{"get":{"responses":{"200":{"headers":{"X-Label":{"schema":{"type":"string","x-domain":{"id":"Label"}}}}}}}}}|})
+  in
+  print_error (G.validate ~config header);
+  [%expect
+    {| #/paths/~1a/get/responses/200/headers/X-Label/schema [external_type]: #/config/external_types/0 cannot bind a parameter or header |}]
+;;
+
+let%test_unit "shared references preserve both uses and their extension metadata" =
+  let doc =
+    json
+      {|{
+  "openapi":"3.1.2","components":{"schemas":{"Row":{"type":"object","properties":{"value":{"type":"string","x-value":1}}}}},
+  "paths":{"/a":{"get":{"responses":{
+    "200":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Row"}}}},
+    "201":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Row"}}}}
+  }}}}
+ }|}
+  in
+  let contract = G.Contract.parse [ source "rows" doc ] |> require in
+  let schemas = G.Contract.schemas contract in
+  let nested =
+    List.filter schemas ~f:(fun s ->
+      Poly.equal (G.Schema.extension s ~name:"x-value") (Some (`Int 1)))
+  in
+  assert (List.length nested = 2);
+  assert (
+    List.count schemas ~f:(fun s ->
+      Poly.equal (G.Schema.origin s) (Some "#/components/schemas/Row"))
+    = 2);
+  assert (
+    List.length
+      (List.dedup_and_sort (List.map nested ~f:G.Schema.pointer) ~compare:String.compare)
+    = 2)
+;;
+
+let%expect_test "extension overflow and fractional divisors are diagnosed" =
+  let c =
+    config {|{"operation_extensions":[{"key":"x-rank","name":"rank","type":"integer"}]}|}
+  in
+  let paths =
+    json {|{"/a":{"get":{"x-rank":9223372036854775808,"responses":{"204":{}}}}}|}
+  in
+  print_error (G.validate ~config:c (replace selected "paths" paths));
+  [%expect {| #/paths/~1a/get/x-rank [extension]: integer outside int64 range |}];
+  print_error (G.validate (modern (json {|{"type":"number","multipleOf":0.01}|})));
+  [%expect
+    {| #/paths/~1pets/get/responses/200/content/application~1json/schema/multipleOf [constraint]: multipleOf requires a positive int64 divisor |}]
 ;;

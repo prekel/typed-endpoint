@@ -440,67 +440,36 @@ product/
 `_` как обычные символы или шаблоны SQL `LIKE`. Для nullable-полей важно
 учесть трёхзначную логику SQL при отрицании.
 
-## 8. Возможные расширения typed-endpoint-openapi
+## 8. Общий контракт и внешний тип фильтра
 
-[ADR 0004](adr/0004-extensible-openapi-codegen.md) предлагает общий контракт,
-внешние типы для DTO и композицию генераторов. Ниже показаны два фрагмента
-этого предложения для фильтров. Сейчас библиотека предоставляет `generate`
-и `generate_sources` и возвращает готовые файлы. Продуктовый генератор
-может читать исходный JSON самостоятельно.
+Модули из [ADR 0006](adr/0006-openapi-operation-catalogue.md) позволяют
+обоим генераторам работать с одной выборкой операций. Передайте список
+`Source.t` в `Typed_endpoint_openapi.Contract.parse`. В генераторе приложения
+обходите `Contract.schemas`, читайте `Schema.extension schema ~name:"x-domain"`.
+Для схемы по ссылке проверьте также `Schema.resolved`. Дедуплицируйте общие
+типы по `Schema.identity` с учётом проекции. `Schema.name` даёт итоговое
+OCaml-имя. Вызовите `Generator.run` с `Server_codegen` и своим генератором.
 
-### Публичное представление контракта
+Чтобы передать тип фильтра прямо в обработчик, добавьте в JSON-конфигурацию
+следующее правило.
 
-Если появятся несколько пользовательских генераторов, им может пригодиться
-общий обход схем с идентификаторами и диагностикой. Возможный фрагмент
-интерфейса выглядит так.
-
-```ocaml
-module Schema : sig
-  type t
-
-  val name : t -> string
-  val identity : t -> string
-  val pointer : t -> string
-  val extension : t -> name:string -> Yojson.Safe.t option
-end
-
-module Contract : sig
-  type t
-
-  val parse
-    :  ?config:Config.t
-    -> Source.t list
-    -> (t, Diagnostic.t list) Result.t
-
-  val schemas : t -> Schema.t list
-end
+```json
+{
+  "external_types": [
+    {
+      "match": {"select": "/x-domain/id", "equals": "Pet"},
+      "module": "Product_filters.Pet_filter_payload"
+    }
+  ]
+}
 ```
 
-Продуктовый генератор тогда сможет извлекать расширения через
-`Schema.extension schema ~name:"x-domain"`. По предложению из ADR расширения
-читаются из исходной схемы до удаления служебных метаданных именования.
-
-### Внешний тип для поля DTO
-
-Можно добавить в конфигурацию HTTP-генератора правило выбора готового модуля
-по метаданным. Пример возможного синтаксиса:
-
-```yaml
-external_types:
-  - match:
-      select: /x-domain/id
-      equals: Pet
-    module: Product_filters.Pet_filter_payload
-```
-
-Модуль `Pet_filter_payload` мог бы реализовать `Typed_endpoint.Json_payload.S`
-с `type t = Pet_filter.t`. Тогда поле `request.body.filter` сразу получило бы
-тип `Pet_filter.t`, а ошибки декодирования возникали бы до вызова контроллера.
-
-При такой интеграции потребуется сохранить исходную схему с `x-domain` и
-согласовать формат ошибок. Сейчас `Json_payload.S.of_yojson` возвращает
-ошибку типа `string`. Для сохранения структурированного пути к узлу понадобится
-явное решение на границе HTTP-слоя.
+`Product_filters.Pet_filter_payload` должен реализовать
+`Typed_endpoint.Json_payload.S` с `type t = Pet_filter.t` и собираться
+до `Dto`. Тогда `request.body.filter` имеет тип `Pet_filter.t`. В экспорт
+попадает исходная схема с `x-domain`. Ошибки декодирования возникают до
+вызова контроллера. `Json_payload.S.of_yojson` возвращает ошибку типа
+`string`, поэтому формат ответа 400 остаётся за маппером приложения.
 
 ## Материалы в репозиториях
 

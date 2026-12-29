@@ -90,7 +90,17 @@ let diagnostic (d : Api.Diagnostic.t) =
   `Assoc [ "path", `String d.path; "code", `String d.code; "message", `String d.message ]
 ;;
 
-let run ~read ~config ~config_path ~directory ~files ~output ~keep_going ~report =
+let run
+      ~selection
+      ~read
+      ~config
+      ~config_path
+      ~directory
+      ~files
+      ~output
+      ~keep_going
+      ~report
+  =
   ensure_dir output;
   let paths = inputs ~directory ~config_path ~report:(canonical report) files in
   if String.is_suffix report ~suffix:".ml" || String.is_suffix report ~suffix:".mli" then
@@ -103,7 +113,13 @@ let run ~read ~config ~config_path ~directory ~files ~output ~keep_going ~report
       try
         let doc = read path in
         Result.map
-          (Api.generate ~config ~on_warning ~collect_errors:true doc)
+          (Api.generate
+             ~source_name:(Path.basename path)
+             ~selection
+             ~config
+             ~on_warning
+             ~collect_errors:true
+             doc)
           ~f:(fun generated ->
             if
               Stdlib.Sys.file_exists dir && Poly.equal (Unix.lstat dir).st_kind Unix.S_LNK

@@ -1,0 +1,10 @@
+{
+  "decode_errors":"auto",
+  "naming":{"type_name":{"select":"/title"}},
+  "runtime_validation":{"responses":"enforce"},
+  "operation_extensions":[
+    {"key":"x-audit","name":"audit","type":"boolean"},
+    {"key":"x-level","name":"level","type":"integer","required":true}
+  ],
+  "external_types":[{"match":{"type":"string","format":"label"},"module":"App_types.Label"}]
+}

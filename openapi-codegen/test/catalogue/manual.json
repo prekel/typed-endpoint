@@ -1,0 +1,6 @@
+{
+ "naming":{"type_name":{"select":"/title"}},
+ "runtime_validation":{"requests":"manual","responses":"manual"},
+ "decode_errors":"auto",
+ "external_types":[{"match":{"select":"/x-unused","equals":"skip"},"module":"Unavailable.Label"}]
+}

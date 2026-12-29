@@ -145,3 +145,21 @@ let%expect_test
   | Error es ->
     Stdlib.failwith (String.concat ~sep:"\n" (List.map es ~f:G.Diagnostic.to_string))
 ;;
+
+let%expect_test "generated links distinguish absent and null; allOf applies on input" =
+  let href query_limit = O.Browse.href { query_limit } in
+  assert (Poly.equal (href None) (Ok "/shelf"));
+  assert (Poly.equal (href (Some None)) (Ok "/shelf?limit=null"));
+  assert (Poly.equal (href (Some (Some 5L))) (Ok "/shelf?limit=5"));
+  let response =
+    B.Client.call
+      (E.Compiled.app (compiled ()))
+      ~headers:[ "content-type", "application/json" ]
+      ~body:{|{"title":""}|}
+      `POST
+      "/shelf"
+  in
+  assert (B.Response.status response = 400);
+  assert (Result.is_error (D.Title.validate ""));
+  assert (Result.is_ok (D.Title.validate "é"))
+;;

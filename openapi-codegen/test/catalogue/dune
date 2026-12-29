@@ -1,0 +1,63 @@
+(rule
+ (enabled_if %{lib-available:typed-endpoint-openapi})
+ (targets
+  support.ml
+  support.mli
+  dto.ml
+  dto.mli
+  operations.ml
+  operations.mli
+  server.ml
+  server.mli)
+ (deps catalogue.json config.json)
+ (action
+  (run
+   %{bin:typed-endpoint-openapi}
+   generate
+   --input
+   %{dep:catalogue.json}
+   --include-tag
+   public
+   --exclude-tag
+   internal
+   --group-by
+   tag
+   --config
+   %{dep:config.json}
+   --output-dir
+   .)))
+
+(library
+ (optional)
+ (package typed-endpoint-openapi)
+ (name catalogue_api)
+ (modules app_types support dto operations server)
+ (libraries base yojson typed-endpoint)
+ (preprocess
+  (pps ppx_let ppx_deriving_yojson typed-endpoint-ppx)))
+
+(library
+ (optional)
+ (package typed-endpoint-openapi)
+ (name catalogue_test)
+ (modules catalogue_test)
+ (inline_tests)
+ (libraries
+  base
+  yojson
+  catalogue_api
+  typed-endpoint-testing
+  dto_only
+  operations_only)
+ (preprocess
+  (pps ppx_expect)))
+
+(rule
+ (alias runtest)
+ (package typed-endpoint-openapi)
+ (enabled_if %{lib-available:typed-endpoint-openapi})
+ (deps
+  .catalogue_api.objs/byte/catalogue_api.cmi
+  .catalogue_api.objs/byte/catalogue_api__Operations.cmi)
+ (action
+  (run bash %{dep:typing.sh} %{ocamlc} .catalogue_api.objs/byte)))
